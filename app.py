@@ -119,11 +119,9 @@ LLM_MODEL_MAX_RETRIES = max(1, get_int("LLM_MODEL_MAX_RETRIES", 2))
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-v4-flash").strip()
-OPENROUTER_FALLBACK_MODELS = os.getenv("OPENROUTER_FALLBACK_MODELS", "").strip()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-GEMINI_FALLBACK_MODELS = os.getenv("GEMINI_FALLBACK_MODELS", "").strip()
 
 # Safer default: fetch every 10 minutes, not every minute.
 FETCH_MINUTES = get_int("FETCH_MINUTES", 10)
@@ -1574,17 +1572,16 @@ def _normalize_llm_provider(provider_name):
     return value
 
 
-def _parse_model_chain(primary_model, fallback_models_raw="", default_model="", strip_models_prefix=False):
-    """Build an ordered, deduplicated list of models from primary + fallback model list."""
+def _parse_model_chain(raw_models, default_model="", strip_models_prefix=False):
+    """Parse an ordered, deduplicated sequence of models from a comma-separated env var."""
     models = []
-    for raw in (primary_model or "", fallback_models_raw or ""):
-        normalized = raw.replace("|", ",").replace(";", ",")
-        for part in normalized.split(","):
-            name = part.strip()
-            if strip_models_prefix and name.startswith("models/"):
-                name = name[len("models/"):]
-            if name and name not in models:
-                models.append(name)
+    normalized = (raw_models or "").replace("|", ",").replace(";", ",")
+    for part in normalized.split(","):
+        name = part.strip()
+        if strip_models_prefix and name.startswith("models/"):
+            name = name[len("models/"):]
+        if name and name not in models:
+            models.append(name)
     if not models and default_model:
         name = default_model.strip()
         if strip_models_prefix and name.startswith("models/"):
@@ -1598,13 +1595,11 @@ def _get_provider_models(provider):
     if provider == "gemini":
         return _parse_model_chain(
             GEMINI_MODEL,
-            GEMINI_FALLBACK_MODELS,
             default_model="gemini-3.5-flash-lite",
             strip_models_prefix=True,
         )
     return _parse_model_chain(
         OPENROUTER_MODEL,
-        OPENROUTER_FALLBACK_MODELS,
         default_model="deepseek/deepseek-v4-flash",
         strip_models_prefix=False,
     )
@@ -1713,7 +1708,7 @@ def _call_openrouter_model(system_prompt, user_prompt, model, fast_fail_on_429=F
 
             if response.status_code == 429 and fast_fail_on_429:
                 log.warning(
-                    f"OpenRouter [{model}] rate limited (429); switching to next fallback model. "
+                    f"OpenRouter [{model}] rate limited (429); switching to next model. "
                     f"{response.text[:300]}"
                 )
                 return None
@@ -1765,7 +1760,7 @@ def _call_openrouter_api(system_prompt, user_prompt, has_fallback_provider=False
         has_more_options = (idx < len(models) - 1) or has_fallback_provider
         if idx > 0:
             log.warning(
-                f"OpenRouter model '{models[idx - 1]}' failed; trying OpenRouter fallback model '{model}'."
+                f"OpenRouter model '{models[idx - 1]}' failed; trying next OpenRouter model '{model}' ({idx + 1}/{len(models)})."
             )
         results = _call_openrouter_model(
             system_prompt,
@@ -1839,7 +1834,7 @@ def _call_gemini_model(system_prompt, user_prompt, model, fast_fail_on_429=False
 
             if response.status_code == 429 and fast_fail_on_429:
                 log.warning(
-                    f"Gemini [{model}] rate limited (429); switching to next fallback model. "
+                    f"Gemini [{model}] rate limited (429); switching to next model. "
                     f"{response.text[:300]}"
                 )
                 return None
@@ -1891,7 +1886,7 @@ def _call_gemini_api(system_prompt, user_prompt, has_fallback_provider=False):
         has_more_options = (idx < len(models) - 1) or has_fallback_provider
         if idx > 0:
             log.warning(
-                f"Gemini model '{models[idx - 1]}' failed; trying Gemini fallback model '{model}'."
+                f"Gemini model '{models[idx - 1]}' failed; trying next Gemini model '{model}' ({idx + 1}/{len(models)})."
             )
         results = _call_gemini_model(
             system_prompt,
@@ -2341,8 +2336,8 @@ def print_config():
     log.info(f"DB_PATH: {DB_PATH}")
     log.info(f"LLM_PROVIDER: {_get_llm_provider_chain()[0]} | LLM_FALLBACK_PROVIDER: {(_get_llm_provider_chain()[1] if len(_get_llm_provider_chain()) > 1 else 'none')}")
     log.info(f"Active LLM chain: {_active_llm_label()}")
-    log.info(f"OPENROUTER models: {' -> '.join(_get_provider_models('openrouter'))}")
-    log.info(f"GEMINI models: {' -> '.join(_get_provider_models('gemini'))}")
+    log.info(f"OPENROUTER_MODEL sequence: {' -> '.join(_get_provider_models('openrouter'))}")
+    log.info(f"GEMINI_MODEL sequence: {' -> '.join(_get_provider_models('gemini'))}")
     log.info(f"LLM_MODEL_MAX_RETRIES: {LLM_MODEL_MAX_RETRIES}")
     log.info(f"FETCH_MINUTES: {FETCH_MINUTES} (fetch and flush now run on independent timers)")
     log.info(f"MAX_CANDIDATES_PER_RUN: {MAX_CANDIDATES_PER_RUN}")
