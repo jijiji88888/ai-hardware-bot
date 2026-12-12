@@ -1572,12 +1572,14 @@ def _normalize_llm_provider(provider_name):
     return value
 
 
-def _parse_model_chain(raw_models, default_model="", strip_models_prefix=False):
-    """Parse an ordered, deduplicated sequence of models from a comma-separated env var."""
+def parse_model_sequence(model_spec, default_model="", strip_models_prefix=False):
+    """Universal parser turning a whitespace/comma/pipe/semicolon-separated model string
+    into an ordered, deduplicated sequence: model1 -> model2 -> model3 -> ...
+    """
     models = []
-    normalized = (raw_models or "").replace("|", ",").replace(";", ",")
-    for part in normalized.split(","):
-        name = part.strip()
+    raw = str(model_spec or "")
+    for token in re.split(r"[\s,;|]+", raw.strip()):
+        name = token.strip()
         if strip_models_prefix and name.startswith("models/"):
             name = name[len("models/"):]
         if name and name not in models:
@@ -1593,12 +1595,12 @@ def _parse_model_chain(raw_models, default_model="", strip_models_prefix=False):
 
 def _get_provider_models(provider):
     if provider == "gemini":
-        return _parse_model_chain(
+        return parse_model_sequence(
             GEMINI_MODEL,
             default_model="gemini-3.5-flash-lite",
             strip_models_prefix=True,
         )
-    return _parse_model_chain(
+    return parse_model_sequence(
         OPENROUTER_MODEL,
         default_model="deepseek/deepseek-v4-flash",
         strip_models_prefix=False,
@@ -1708,7 +1710,7 @@ def _call_openrouter_model(system_prompt, user_prompt, model, fast_fail_on_429=F
 
             if response.status_code == 429 and fast_fail_on_429:
                 log.warning(
-                    f"OpenRouter [{model}] rate limited (429); switching to next model. "
+                    f"OpenRouter [{model}] rate limited (429); switching to next model in sequence. "
                     f"{response.text[:300]}"
                 )
                 return None
@@ -1742,34 +1744,6 @@ def _call_openrouter_model(system_prompt, user_prompt, model, fast_fail_on_429=F
                 log.warning(
                     f"OpenRouter [{model}] failed after {LLM_MODEL_MAX_RETRIES} attempt(s): {repr(exc)}"
                 )
-
-    return None
-
-
-def _call_openrouter_api(system_prompt, user_prompt, has_fallback_provider=False):
-    if not OPENROUTER_API_KEY:
-        log.error("Missing OPENROUTER_API_KEY. OpenRouter classification skipped.")
-        return None
-
-    models = _get_provider_models("openrouter")
-    if not models:
-        log.error("No OpenRouter models configured. OpenRouter classification skipped.")
-        return None
-
-    for idx, model in enumerate(models):
-        has_more_options = (idx < len(models) - 1) or has_fallback_provider
-        if idx > 0:
-            log.warning(
-                f"OpenRouter model '{models[idx - 1]}' failed; trying next OpenRouter model '{model}' ({idx + 1}/{len(models)})."
-            )
-        results = _call_openrouter_model(
-            system_prompt,
-            user_prompt,
-            model=model,
-            fast_fail_on_429=has_more_options,
-        )
-        if results is not None:
-            return results
 
     return None
 
@@ -1834,7 +1808,7 @@ def _call_gemini_model(system_prompt, user_prompt, model, fast_fail_on_429=False
 
             if response.status_code == 429 and fast_fail_on_429:
                 log.warning(
-                    f"Gemini [{model}] rate limited (429); switching to next model. "
+                    f"Gemini [{model}] rate limited (429); switching to next model in sequence. "
                     f"{response.text[:300]}"
                 )
                 return None
@@ -1872,23 +1846,27 @@ def _call_gemini_model(system_prompt, user_prompt, model, fast_fail_on_429=False
     return None
 
 
-def _call_gemini_api(system_prompt, user_prompt, has_fallback_provider=False):
-    if not GEMINI_API_KEY:
-        log.error("Missing GEMINI_API_KEY. Gemini API classification skipped.")
+def _query_provider_model_sequence(provider, system_prompt, user_prompt, has_fallback_provider=False):
+    """Universal sequential model runner for any configured LLM provider."""
+    provider_label = "Gemini" if provider == "gemini" else "OpenRouter"
+    if not _provider_has_key(provider):
+        log.error(f"Missing API key for {provider_label}. {provider_label} classification skipped.")
         return None
 
-    models = _get_provider_models("gemini")
+    models = _get_provider_models(provider)
     if not models:
-        log.error("No Gemini models configured. Gemini API classification skipped.")
+        log.error(f"No models configured for {provider_label}. {provider_label} classification skipped.")
         return None
+
+    call_fn = _call_gemini_model if provider == "gemini" else _call_openrouter_model
 
     for idx, model in enumerate(models):
         has_more_options = (idx < len(models) - 1) or has_fallback_provider
         if idx > 0:
             log.warning(
-                f"Gemini model '{models[idx - 1]}' failed; trying next Gemini model '{model}' ({idx + 1}/{len(models)})."
+                f"{provider_label} model '{models[idx - 1]}' failed; trying next model '{model}' ({idx + 1}/{len(models)})."
             )
-        results = _call_gemini_model(
+        results = call_fn(
             system_prompt,
             user_prompt,
             model=model,
@@ -1991,14 +1969,12 @@ Return only valid JSON using this schema:
             log.warning(
                 f"Primary LLM provider exhausted all models; falling back to {_provider_display_name(provider)}."
             )
-        if provider == "gemini":
-            results = _call_gemini_api(
-                system_prompt, user_prompt, has_fallback_provider=has_fallback_provider
-            )
-        else:
-            results = _call_openrouter_api(
-                system_prompt, user_prompt, has_fallback_provider=has_fallback_provider
-            )
+        results = _query_provider_model_sequence(
+            provider,
+            system_prompt,
+            user_prompt,
+            has_fallback_provider=has_fallback_provider,
+        )
         if results is not None:
             return results
 
