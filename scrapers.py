@@ -4,12 +4,19 @@ import json
 import logging
 import os
 import re
+import warnings
+import xml.etree.ElementTree as ET
 from threading import Lock
 from urllib.parse import urljoin, urlsplit
 
 import feedparser
 import requests
 from bs4 import BeautifulSoup
+
+try:
+    from bs4 import XMLParsedAsHTMLWarning
+except ImportError:
+    XMLParsedAsHTMLWarning = None
 
 try:
     from curl_cffi import requests as curl_requests
@@ -579,51 +586,184 @@ def _scrape_wp_json_api(base_url, label, max_items, normalize_url_fn=_normalize_
         return []
 
 
+def _xml_local_name(tag):
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _sitemap_url_numbers(url):
+    """Extract numeric components from a sitemap URL path for newest-first tie-breaking
+    (e.g. post-sitemap45.xml > post-sitemap9.xml > post-sitemap.xml)."""
+    path = urlsplit(str(url or "")).path
+    return tuple(int(n) for n in re.findall(r"\d+", path))
+
+
+def _parse_sitemap_document(xml_text):
+    """Parse XML sitemap (<urlset> or <sitemapindex>) via stdlib ElementTree without
+    triggering BeautifulSoup's XMLParsedAsHTMLWarning. Falls back to warning-suppressed
+    BeautifulSoup only for malformed XML."""
+    child_sitemaps = []
+    url_entries = []
+    cleaned = (xml_text or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        return child_sitemaps, url_entries
+
+    try:
+        root = ET.fromstring(cleaned.encode("utf-8"))
+        for elem in root.iter():
+            local = _xml_local_name(elem.tag)
+            if local == "sitemap":
+                loc = ""
+                lastmod = ""
+                for child in elem:
+                    cname = _xml_local_name(child.tag)
+                    if cname == "loc" and child.text:
+                        loc = child.text.strip()
+                    elif cname == "lastmod" and child.text:
+                        lastmod = _clean_text(child.text)
+                if loc:
+                    child_sitemaps.append((loc, lastmod))
+            elif local == "url":
+                loc = ""
+                lastmod = ""
+                news_title = ""
+                news_pub_date = ""
+                for child in elem:
+                    cname = _xml_local_name(child.tag)
+                    if cname == "loc" and child.text and not loc:
+                        loc = child.text.strip()
+                    elif cname == "lastmod" and child.text and not lastmod:
+                        lastmod = _clean_text(child.text)
+                    elif cname == "news":
+                        for news_child in child.iter():
+                            nname = _xml_local_name(news_child.tag)
+                            ntext = (news_child.text or "").strip()
+                            if not ntext:
+                                continue
+                            if nname == "title" and not news_title:
+                                news_title = clean_scraped_title(ntext)
+                            elif nname == "publication_date" and not news_pub_date:
+                                news_pub_date = _clean_text(ntext)
+                if loc:
+                    url_entries.append((loc, news_title, news_pub_date or lastmod))
+        return child_sitemaps, url_entries
+    except ET.ParseError:
+        pass
+
+    with warnings.catch_warnings():
+        if XMLParsedAsHTMLWarning is not None:
+            warnings.simplefilter("ignore", XMLParsedAsHTMLWarning)
+        soup = BeautifulSoup(cleaned, "html.parser")
+
+    for sm_tag in soup.find_all("sitemap"):
+        loc_tag = sm_tag.find("loc", recursive=False)
+        if loc_tag and loc_tag.get_text().strip():
+            lastmod_tag = sm_tag.find("lastmod", recursive=False)
+            lastmod = _clean_text(lastmod_tag.get_text()) if lastmod_tag else ""
+            child_sitemaps.append((loc_tag.get_text().strip(), lastmod))
+
+    for url_tag in soup.find_all("url"):
+        loc_tag = url_tag.find("loc", recursive=False)
+        if not loc_tag or not loc_tag.get_text().strip():
+            continue
+        loc = loc_tag.get_text().strip()
+        news_tag = url_tag.find("news:news", recursive=False) or url_tag.find("news", recursive=False)
+        title = ""
+        news_pub = ""
+        if news_tag:
+            title_tag = news_tag.find("news:title") or news_tag.find("title")
+            if title_tag and title_tag.get_text().strip():
+                title = clean_scraped_title(title_tag.get_text())
+            pub_tag = news_tag.find("news:publication_date") or news_tag.find("publication_date")
+            if pub_tag and pub_tag.get_text().strip():
+                news_pub = _clean_text(pub_tag.get_text())
+        lastmod_tag = url_tag.find("lastmod", recursive=False)
+        lastmod = _clean_text(lastmod_tag.get_text()) if lastmod_tag else ""
+        url_entries.append((loc, title, news_pub or lastmod))
+
+    return child_sitemaps, url_entries
+
+
 def _scrape_xml_sitemap(sitemap_urls, label, url_pattern, max_items, normalize_url_fn=_normalize_url):
-    for sm_url in sitemap_urls:
+    pending = list(sitemap_urls)
+    visited = set()
+    items = []
+    seen = set()
+    fetches = 0
+    max_fetches = 6
+
+    while pending and fetches < max_fetches:
+        sm_url = pending.pop(0)
+        if not sm_url or sm_url in visited:
+            continue
+        visited.add(sm_url)
+        fetches += 1
         try:
             resp = browser_get(sm_url, timeout=20)
             if resp.status_code != 200:
                 continue
             xml_text = decode_response_text(resp)
-            soup = BeautifulSoup(xml_text, "html.parser")
-            items = []
-            seen = set()
-            for url_tag in soup.find_all("url"):
-                loc_tag = url_tag.find("loc")
-                if not loc_tag:
-                    continue
-                loc = normalize_url_fn(loc_tag.get_text().strip())
+            child_sitemaps, url_entries = _parse_sitemap_document(xml_text)
+
+            if child_sitemaps:
+                # Prioritize news/blog/post child sitemaps, newest lastmod, and highest numeric index first
+                child_sitemaps.sort(
+                    key=lambda entry: (
+                        1 if re.search(r"(?:news|blog|post|article)", entry[0], re.IGNORECASE) else 0,
+                        entry[1] or "",
+                        _sitemap_url_numbers(entry[0]),
+                    ),
+                    reverse=True,
+                )
+                prioritized_children = [
+                    child_loc
+                    for child_loc, _ in child_sitemaps[:max_fetches]
+                    if child_loc not in visited
+                ]
+                if prioritized_children:
+                    prioritized_set = set(prioritized_children)
+                    pending = prioritized_children + [u for u in pending if u not in prioritized_set]
+
+            for raw_loc, raw_title, raw_pub in url_entries:
+                loc = normalize_url_fn(raw_loc)
                 if not loc or loc in seen:
                     continue
                 if url_pattern and not re.search(url_pattern, loc, re.IGNORECASE):
                     continue
                 seen.add(loc)
-                title_tag = url_tag.find("news:title") or url_tag.find("title")
-                if title_tag and title_tag.get_text().strip():
-                    title = clean_scraped_title(title_tag.get_text())
+                if raw_title:
+                    title = raw_title
                 else:
                     slug = urlsplit(loc).path.rstrip("/").rsplit("/", 1)[-1]
                     title = _clean_text(slug.replace("-", " ").replace("_", " ")).capitalize()
                 if is_garbage_title(title):
                     continue
-                pub_tag = url_tag.find("news:publication_date") or url_tag.find("lastmod")
-                pub_date = _clean_text(pub_tag.get_text()) if pub_tag else _utc_now().isoformat()
+                pub_date = raw_pub
+                if not pub_date:
+                    date_match = re.search(r"/(20\d{2})[-/](\d{1,2})[-/](\d{1,2})", loc)
+                    if date_match:
+                        y, m, d = date_match.groups()
+                        pub_date = f"{y}-{int(m):02d}-{int(d):02d}T00:00:00+00:00"
+                    else:
+                        pub_date = _utc_now().isoformat()
                 items.append({
                     "title": title,
                     "url": loc,
                     "source": f"Web / {label}",
                     "source_type": "scraped_web",
-                    "published_at": pub_date or _utc_now().isoformat(),
+                    "published_at": pub_date,
                     "category": "Hardware",
                     "raw_summary": title,
                 })
-                if len(items) >= max_items:
-                    return items
-            if items:
-                return items
+            if len(items) >= max_items:
+                break
         except Exception:
             continue
+
+    if items:
+        items.sort(key=lambda x: x["published_at"], reverse=True)
+        return items[:max_items]
     return []
 
 
@@ -753,7 +893,7 @@ def scrape_datacenterdynamics(base_url, label, max_items, normalize_url_fn=_norm
 
 
 def scrape_hpcwire(base_url, label, max_items, normalize_url_fn=_normalize_url):
-    """Dedicated scraper for HPCwire (WP REST API -> TLS-impersonated RSS -> HTML -> Jina Reader -> Wayback)."""
+    """Dedicated scraper for HPCwire (WP REST API -> TLS-impersonated RSS -> HTML -> Jina Reader -> XML sitemap -> Wayback)."""
     site_url = base_url or "https://www.hpcwire.com/"
     hpc_pattern = r"/(?:20\d{2}/\d{2}/\d{2}|off-the-wire)/[a-z0-9-]+"
     ignore_patterns = re.compile(r"/(about|contact|privacy|terms|login|register|search|tag|author)/?", re.IGNORECASE)
@@ -783,13 +923,28 @@ def scrape_hpcwire(base_url, label, max_items, normalize_url_fn=_normalize_url):
                 log.info(f"scraper[HPCwire]: extracted {len(items)} items from HTML")
                 return items
         else:
-            log.info(f"scraper[HPCwire]: HTML returned HTTP {resp.status_code}; trying Jina Reader & Wayback...")
+            log.info(f"scraper[HPCwire]: HTML returned HTTP {resp.status_code}; trying Jina Reader, sitemap & Wayback...")
     except Exception as exc:
         log.info(f"scraper[HPCwire]: HTML fetch issue: {repr(exc)}")
 
     items = _scrape_via_jina_reader(site_url, label, hpc_pattern, ignore_patterns, max_items, normalize_url_fn)
     if items:
         log.info(f"scraper[HPCwire]: extracted {len(items)} items via Jina Reader")
+        return items
+
+    items = _scrape_xml_sitemap(
+        [
+            "https://www.hpcwire.com/sitemap_index.xml",
+            "https://www.hpcwire.com/post-sitemap.xml",
+            "https://www.hpcwire.com/sitemap.xml",
+        ],
+        label,
+        hpc_pattern,
+        max_items,
+        normalize_url_fn,
+    )
+    if items:
+        log.info(f"scraper[HPCwire]: extracted {len(items)} items from XML sitemap")
         return items
 
     items = _scrape_wayback_html_fallback(site_url, label, hpc_pattern, ignore_patterns, max_items, normalize_url_fn)
@@ -799,25 +954,26 @@ def scrape_hpcwire(base_url, label, max_items, normalize_url_fn=_normalize_url):
 
 
 def scrape_ocp_blog(base_url, label, max_items, normalize_url_fn=_normalize_url):
-    """Dedicated scraper for Open Compute Project Blog (clean TLS-impersonated HTML -> Jina Reader -> XML sitemap -> Wayback)."""
+    """Dedicated scraper for Open Compute Project News/Blog (TLS-impersonated HTML -> Jina Reader -> XML sitemap -> Wayback)."""
     parsed_in = urlsplit(base_url or "")
-    # Normalize root/legacy RSS URLs to the canonical OCP news/blog listing page
-    if parsed_in.path.rstrip("/") in ("", "/blog/rss", "/blog/feed"):
-        blog_url = "https://www.opencompute.org/blog"
+    norm_path = parsed_in.path.rstrip("/").lower()
+    # Normalize root and legacy /blog URLs to the current canonical OCP News listing page
+    if norm_path in ("", "/blog", "/blog/rss", "/blog/feed", "/news"):
+        news_url = "https://www.opencompute.org/news/"
     else:
-        blog_url = base_url or "https://www.opencompute.org/blog"
+        news_url = base_url or "https://www.opencompute.org/news/"
 
-    ocp_pattern = r"/blog/(?!(?:author|tag|category|rss|feed|page|search)(?:/|$))[a-z0-9][a-z0-9-]{3,}/?$"
+    ocp_pattern = r"/(?:news|blog)/(?!(?:author|tag|category|rss|feed|page|search)(?:/|$))[a-z0-9][a-z0-9_-]{3,}/?(?:\?.*)?$"
     ignore_patterns = re.compile(
-        r"/(about|contact|privacy|terms|login|register|search|author|tag|category|rss|feed)/?",
+        r"/(about|contact|privacy|terms|login|register|search|author|tag|category|rss|feed|page)/?",
         re.IGNORECASE,
     )
 
     try:
-        resp = browser_get(blog_url, timeout=20)
+        resp = browser_get(news_url, timeout=20)
         if resp.status_code == 200:
             items = _parse_html_articles(
-                decode_response_text(resp), blog_url, label, ocp_pattern, ignore_patterns, max_items, normalize_url_fn
+                decode_response_text(resp), news_url, label, ocp_pattern, ignore_patterns, max_items, normalize_url_fn
             )
             if items:
                 log.info(f"scraper[OCP]: extracted {len(items)} items from HTML")
@@ -827,7 +983,7 @@ def scrape_ocp_blog(base_url, label, max_items, normalize_url_fn=_normalize_url)
     except Exception as exc:
         log.info(f"scraper[OCP]: HTML fetch issue: {repr(exc)}")
 
-    items = _scrape_via_jina_reader(blog_url, label, ocp_pattern, ignore_patterns, max_items, normalize_url_fn)
+    items = _scrape_via_jina_reader(news_url, label, ocp_pattern, ignore_patterns, max_items, normalize_url_fn)
     if items:
         log.info(f"scraper[OCP]: extracted {len(items)} items via Jina Reader")
         return items
@@ -835,7 +991,8 @@ def scrape_ocp_blog(base_url, label, max_items, normalize_url_fn=_normalize_url)
     items = _scrape_xml_sitemap(
         [
             "https://www.opencompute.org/sitemap.xml",
-            "https://www.opencompute.org/blog/sitemap.xml",
+            "https://www.opencompute.org/sitemap_index.xml",
+            "https://www.opencompute.org/news/sitemap.xml",
         ],
         label,
         ocp_pattern,
@@ -846,7 +1003,7 @@ def scrape_ocp_blog(base_url, label, max_items, normalize_url_fn=_normalize_url)
         log.info(f"scraper[OCP]: extracted {len(items)} items from XML sitemap")
         return items
 
-    items = _scrape_wayback_html_fallback(blog_url, label, ocp_pattern, ignore_patterns, max_items, normalize_url_fn)
+    items = _scrape_wayback_html_fallback(news_url, label, ocp_pattern, ignore_patterns, max_items, normalize_url_fn)
     if items:
         log.info(f"scraper[OCP]: recovered {len(items)} items via Wayback snapshot")
     return items

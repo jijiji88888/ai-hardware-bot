@@ -214,7 +214,7 @@ DEFAULT_HTML_SCRAPER_TARGETS = [
     ("TrendForce News", r"https://www.trendforce.com/news/;;/\d{4}/\d{2}/\d{2}/"),
     ("Data Center Dynamics", r"https://www.datacenterdynamics.com/en/news/;;/en/(?:news|analysis|opinions|product-news)/[a-z0-9-]+"),
     ("HPCwire", r"https://www.hpcwire.com/;;/(?:20\d{2}/\d{2}/\d{2}|off-the-wire)/[a-z0-9-]+"),
-    ("OCP Blog", "https://www.opencompute.org/blog"),
+    ("OCP Blog", "https://www.opencompute.org/news/"),
 ]
 
 # Step 3: SEC EDGAR polling — market-wide full-text search (EFTS)
@@ -1567,6 +1567,43 @@ DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4-flash"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 _AUTH_ERROR = object()
 
+GEMINI_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "results": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "index": {"type": "INTEGER"},
+                    "relevant": {"type": "BOOLEAN"},
+                    "score": {"type": "NUMBER"},
+                    "category": {"type": "STRING"},
+                    "hardware_domain": {"type": "STRING"},
+                    "bottleneck_addressed": {"type": "STRING"},
+                    "specific_tech": {"type": "STRING"},
+                    "why_it_matters": {"type": "STRING"},
+                    "ai_revolution_thesis": {"type": "STRING"},
+                    "telegram_summary": {"type": "STRING"},
+                },
+                "required": [
+                    "index",
+                    "relevant",
+                    "score",
+                    "category",
+                    "hardware_domain",
+                    "bottleneck_addressed",
+                    "specific_tech",
+                    "why_it_matters",
+                    "ai_revolution_thesis",
+                    "telegram_summary",
+                ],
+            },
+        }
+    },
+    "required": ["results"],
+}
+
 
 def _normalize_llm_provider(provider_name):
     value = (provider_name or "").strip().lower()
@@ -1655,23 +1692,77 @@ def _active_llm_label():
     return " -> fallback ".join(parts)
 
 
+def _strip_json_trailing_commas(text):
+    """Remove trailing commas before '}' or ']' outside JSON string literals."""
+    out = []
+    in_string = False
+    escape = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def parse_llm_json(text, provider_name="LLM"):
     if not text:
         raise ValueError("Empty response text.")
 
-    text = text.strip()
-    if text.startswith("```"):
-        text = text.replace("```json", "").replace("```", "").strip()
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    candidates = [cleaned]
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start >= 0 and end > start:
+        sliced = cleaned[start:end + 1]
+        if sliced != cleaned:
+            candidates.append(sliced)
 
     parsed = None
-    try:
-        parsed = json.loads(text)
-    except Exception:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start >= 0 and end > start:
-            parsed = json.loads(text[start:end + 1])
+    last_exc = None
+    for cand in candidates:
+        for attempt_text, strict in (
+            (cand, True),
+            (cand, False),
+            (_strip_json_trailing_commas(cand), False),
+        ):
+            try:
+                parsed = json.loads(attempt_text, strict=strict)
+                break
+            except Exception as exc:
+                last_exc = exc
+        if parsed is not None:
+            break
 
+    if parsed is None and last_exc is not None:
+        raise last_exc
     if not isinstance(parsed, dict):
         raise ValueError(f"{provider_name} response was not a JSON object.")
     if "results" not in parsed or not isinstance(parsed["results"], list):
@@ -1679,9 +1770,15 @@ def parse_llm_json(text, provider_name="LLM"):
     return parsed
 
 
-def _build_llm_request(provider, model, api_key, system_prompt, user_prompt):
+def _build_llm_request(provider, model, api_key, system_prompt, user_prompt, use_schema=True):
     user_json = json.dumps(user_prompt, ensure_ascii=False)
     if provider == "gemini":
+        gen_config = {
+            "temperature": 0.05,
+            "responseMimeType": "application/json",
+        }
+        if use_schema and str(model or "").lower().startswith("gemini"):
+            gen_config["responseSchema"] = GEMINI_RESPONSE_SCHEMA
         return (
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             {
@@ -1696,10 +1793,7 @@ def _build_llm_request(provider, model, api_key, system_prompt, user_prompt):
                         "parts": [{"text": user_json}],
                     }
                 ],
-                "generationConfig": {
-                    "temperature": 0.05,
-                    "responseMimeType": "application/json",
-                },
+                "generationConfig": gen_config,
             },
         )
     return (
@@ -1732,11 +1826,18 @@ def _extract_llm_text(provider, data):
 
     if provider == "gemini":
         candidates_resp = data.get("candidates") or []
-        parts = (
-            (candidates_resp[0].get("content") or {}).get("parts") or []
-            if candidates_resp
-            else []
-        )
+        if not candidates_resp:
+            feedback = data.get("promptFeedback") or {}
+            block_reason = feedback.get("blockReason")
+            if block_reason:
+                return "", ("blocked", f"Gemini promptFeedback blockReason={block_reason}")
+            return "", None
+
+        first_candidate = candidates_resp[0]
+        if not isinstance(first_candidate, dict):
+            return "", ("invalid_candidate", str(first_candidate)[:300])
+        finish_reason = first_candidate.get("finishReason")
+        parts = (first_candidate.get("content") or {}).get("parts") or []
         text_parts = [
             part.get("text", "")
             for part in parts
@@ -1748,7 +1849,12 @@ def _extract_llm_text(provider, data):
                 for part in parts
                 if isinstance(part, dict) and part.get("text")
             ]
-        return "".join(text_parts), None
+        joined = "".join(text_parts)
+        if finish_reason and finish_reason not in ("STOP", "FINISH_REASON_UNSPECIFIED"):
+            if not joined:
+                return "", (finish_reason, f"Gemini candidate empty with finishReason={finish_reason}")
+            log.warning(f"Gemini returned non-STOP finishReason={finish_reason}; attempting to parse output.")
+        return joined, None
 
     choices = data.get("choices") or []
     content = (choices[0].get("message") or {}).get("content") if choices else ""
@@ -1760,7 +1866,7 @@ def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False
     spec = _provider_spec(provider)
     label = f"{spec['label']} [{model}]"
     url, headers, payload = _build_llm_request(
-        provider, model, spec["api_key"], system_prompt, user_prompt
+        provider, model, spec["api_key"], system_prompt, user_prompt, use_schema=True
     )
 
     for attempt in range(LLM_MODEL_MAX_RETRIES):
@@ -1771,6 +1877,23 @@ def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False
                 json=payload,
                 timeout=90,
             )
+
+            # Fallback transparently if a specific Gemini model variant rejects responseSchema with HTTP 400
+            err_body_lower = (response.text or "").lower()
+            if (
+                provider == "gemini"
+                and response.status_code == 400
+                and "responseSchema" in (payload.get("generationConfig") or {})
+                and any(tok in err_body_lower for tok in ("schema", "controlled generation", "structured"))
+            ):
+                log.info(f"{label} rejected responseSchema (HTTP 400); retrying once without responseSchema.")
+                payload["generationConfig"].pop("responseSchema", None)
+                response = requests.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=90,
+                )
 
             if response.status_code == 200:
                 text, embedded_err = _extract_llm_text(provider, response.json())
@@ -2341,6 +2464,23 @@ def main():
     run_pipeline()
     send_digest()
 
+    class SilentExecutorsFilter(logging.Filter):
+        def filter(self, record):
+            msg = record.getMessage()
+            if "maybe_flush" in msg and ("Running job" in msg or "executed successfully" in msg):
+                return False
+            return True
+
+    logging.root.addFilter(SilentExecutorsFilter())
+    for handler in logging.root.handlers:
+        handler.addFilter(SilentExecutorsFilter())
+
+    for name in ["apscheduler", "apscheduler.scheduler", "apscheduler.executors.default", "apscheduler.executors.pool"]:
+        exec_log = logging.getLogger(name)
+        exec_log.setLevel(logging.WARNING)
+        exec_log.propagate = False
+        exec_log.addFilter(SilentExecutorsFilter())
+
     scheduler = BackgroundScheduler(timezone="UTC")
 
     scheduler.add_job(
@@ -2374,23 +2514,6 @@ def main():
         max_instances=1,
         coalesce=True,
     )
-
-    class SilentExecutorsFilter(logging.Filter):
-        def filter(self, record):
-            msg = record.getMessage()
-            if "maybe_flush" in msg and ("Running job" in msg or "executed successfully" in msg):
-                return False
-            return True
-
-    logging.root.addFilter(SilentExecutorsFilter())
-    for handler in logging.root.handlers:
-        handler.addFilter(SilentExecutorsFilter())
-
-    for name in ["apscheduler", "apscheduler.scheduler", "apscheduler.executors.default", "apscheduler.executors.pool"]:
-        exec_log = logging.getLogger(name)
-        exec_log.setLevel(logging.WARNING)
-        exec_log.propagate = False
-        exec_log.addFilter(SilentExecutorsFilter())
 
     scheduler.start()
     log.info("Scheduler active. Main thread blocking.")
