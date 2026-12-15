@@ -115,6 +115,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openrouter").strip().lower()
 LLM_FALLBACK_PROVIDER = os.getenv("LLM_FALLBACK_PROVIDER", "").strip().lower()
+LLM_MODEL_MAX_RETRIES = max(1, get_int("LLM_MODEL_MAX_RETRIES", 2))
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-v4-flash").strip()
@@ -1561,26 +1562,97 @@ def fetch_sec_edgar():
 # LLM classification (OpenRouter + Official Gemini API)
 # =========================
 
+SUPPORTED_LLM_PROVIDERS = {"openrouter", "gemini"}
+DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+_AUTH_ERROR = object()
 
-def _get_llm_provider_chain():
-    """Return ordered list of providers to attempt: primary first, optional fallback second."""
-    valid = {"openrouter", "gemini"}
-    primary = LLM_PROVIDER if LLM_PROVIDER in valid else "openrouter"
+
+def _normalize_llm_provider(provider_name):
+    value = (provider_name or "").strip().lower()
+    if value in {"google", "gemini-official", "google-gemini"}:
+        return "gemini"
+    return value
+
+
+def _is_real_api_key(key):
+    value = (key or "").strip()
+    return bool(value) and not (value.startswith("your_") and value.endswith("_here"))
+
+
+def parse_model_sequence(raw_models, default_model="", strip_models_prefix=False):
+    """Parse whitespace-, comma-, semicolon-, or pipe-separated models into a deduplicated ordered list."""
+    for source in (raw_models, default_model):
+        models = []
+        cleaned = str(source or "").strip().strip('"').strip("'")
+        for part in re.split(r"[\s,;|]+", cleaned):
+            name = part.strip().strip('"').strip("'")
+            if strip_models_prefix and name.startswith("models/"):
+                name = name[len("models/"):]
+            if name and name not in models:
+                models.append(name)
+        if models:
+            return models
+    return []
+
+
+def _provider_spec(provider):
+    if provider == "gemini":
+        return {
+            "label": "Gemini",
+            "api_key": GEMINI_API_KEY,
+            "models": parse_model_sequence(
+                GEMINI_MODEL,
+                default_model=DEFAULT_GEMINI_MODEL,
+                strip_models_prefix=True,
+            ),
+        }
+    return {
+        "label": "OpenRouter",
+        "api_key": OPENROUTER_API_KEY,
+        "models": parse_model_sequence(
+            OPENROUTER_MODEL,
+            default_model=DEFAULT_OPENROUTER_MODEL,
+            strip_models_prefix=False,
+        ),
+    }
+
+
+def _get_llm_provider_chain(warn=False):
+    primary = _normalize_llm_provider(LLM_PROVIDER) or "openrouter"
+    if primary not in SUPPORTED_LLM_PROVIDERS:
+        if warn:
+            log.warning(f"Unsupported LLM_PROVIDER={LLM_PROVIDER!r}; defaulting to 'openrouter'.")
+        primary = "openrouter"
+
     chain = [primary]
-    if LLM_FALLBACK_PROVIDER in valid and LLM_FALLBACK_PROVIDER != primary:
-        chain.append(LLM_FALLBACK_PROVIDER)
+    fallback = _normalize_llm_provider(LLM_FALLBACK_PROVIDER)
+    if fallback:
+        if fallback not in SUPPORTED_LLM_PROVIDERS:
+            if warn:
+                log.warning(f"Unsupported LLM_FALLBACK_PROVIDER={LLM_FALLBACK_PROVIDER!r}; ignoring fallback.")
+        elif fallback != primary:
+            chain.append(fallback)
     return chain
 
 
-def _provider_display_name(provider):
-    if provider == "gemini":
-        return f"Gemini ({GEMINI_MODEL})"
-    return f"OpenRouter ({OPENROUTER_MODEL})"
+def _get_llm_execution_plan():
+    """Flatten all keyed providers and their ordered model sequences into [(provider, model), ...]."""
+    return [
+        (provider, model)
+        for provider in _get_llm_provider_chain()
+        if _is_real_api_key(_provider_spec(provider)["api_key"])
+        for model in _provider_spec(provider)["models"]
+    ]
 
 
 def _active_llm_label():
-    chain = _get_llm_provider_chain()
-    return " -> ".join(_provider_display_name(p) for p in chain)
+    parts = []
+    for provider in _get_llm_provider_chain():
+        spec = _provider_spec(provider)
+        model_chain = " -> ".join(spec["models"]) if spec["models"] else "(unconfigured)"
+        parts.append(f"{spec['label']} ({model_chain})")
+    return " -> fallback ".join(parts)
 
 
 def parse_llm_json(text, provider_name="LLM"):
@@ -1607,29 +1679,91 @@ def parse_llm_json(text, provider_name="LLM"):
     return parsed
 
 
-def _call_openrouter_api(system_prompt, user_prompt):
-    if not OPENROUTER_API_KEY:
-        log.error("Missing OPENROUTER_API_KEY. OpenRouter classification skipped.")
-        return None
+def _build_llm_request(provider, model, api_key, system_prompt, user_prompt):
+    user_json = json.dumps(user_prompt, ensure_ascii=False)
+    if provider == "gemini":
+        return (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            {
+                "x-goog-api-key": api_key,
+                "Content-Type": "application/json",
+            },
+            {
+                "systemInstruction": {"parts": [{"text": system_prompt.strip()}]},
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [{"text": user_json}],
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.05,
+                    "responseMimeType": "application/json",
+                },
+            },
+        )
+    return (
+        "https://openrouter.ai/api/v1/chat/completions",
+        {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt.strip()},
+                {"role": "user", "content": user_json},
+            ],
+            "temperature": 0.05,
+            "response_format": {"type": "json_object"},
+        },
+    )
 
-    payload = {
-        "model": OPENROUTER_MODEL,
-        "messages": [
-            {"role": "system", "content": system_prompt.strip()},
-            {"role": "user", "content": json.dumps(user_prompt, ensure_ascii=False)},
-        ],
-        "temperature": 0.05,
-        "response_format": {"type": "json_object"},
-    }
 
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-    }
+def _extract_llm_text(provider, data):
+    """Return (text, embedded_error) where embedded_error is (code, message) or None."""
+    if not isinstance(data, dict):
+        return "", ("invalid_payload", str(data)[:300])
 
-    url = "https://openrouter.ai/api/v1/chat/completions"
+    if data.get("error"):
+        err = data["error"]
+        code = err.get("code") if isinstance(err, dict) else None
+        return "", (code or "error", str(err)[:300])
 
-    for attempt in range(3):
+    if provider == "gemini":
+        candidates_resp = data.get("candidates") or []
+        parts = (
+            (candidates_resp[0].get("content") or {}).get("parts") or []
+            if candidates_resp
+            else []
+        )
+        text_parts = [
+            part.get("text", "")
+            for part in parts
+            if isinstance(part, dict) and part.get("text") and not part.get("thought")
+        ]
+        if not text_parts and parts:
+            text_parts = [
+                part.get("text", "")
+                for part in parts
+                if isinstance(part, dict) and part.get("text")
+            ]
+        return "".join(text_parts), None
+
+    choices = data.get("choices") or []
+    content = (choices[0].get("message") or {}).get("content") if choices else ""
+    return (content or ""), None
+
+
+def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False):
+    """Universal HTTP transport + retry handler for a single (provider, model) target."""
+    spec = _provider_spec(provider)
+    label = f"{spec['label']} [{model}]"
+    url, headers, payload = _build_llm_request(
+        provider, model, spec["api_key"], system_prompt, user_prompt
+    )
+
+    for attempt in range(LLM_MODEL_MAX_RETRIES):
         try:
             response = requests.post(
                 url,
@@ -1639,120 +1773,120 @@ def _call_openrouter_api(system_prompt, user_prompt):
             )
 
             if response.status_code == 200:
-                data = response.json()
-                text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+                text, embedded_err = _extract_llm_text(provider, response.json())
+                if embedded_err:
+                    err_code, err_msg = embedded_err
+                    if str(err_code) in {"401", "403"}:
+                        log.error(
+                            f"{label} auth error ({err_code}); skipping remaining {spec['label']} models. {err_msg}"
+                        )
+                        return _AUTH_ERROR
+                    if fast_fail and str(err_code) in {"429", "503"}:
+                        log.warning(
+                            f"{label} rate-limited/overloaded ({err_code}); switching to next model immediately. {err_msg}"
+                        )
+                        return None
+                    raise ValueError(f"Embedded API error ({err_code}): {err_msg}")
 
                 if DEBUG_LLM:
-                    log.debug(f"OpenRouter raw response:\n{text[:2500]}")
+                    log.debug(f"{label} raw response:\n{text[:2500]}")
 
-                parsed = parse_llm_json(text, provider_name="OpenRouter")
+                parsed = parse_llm_json(text, provider_name=label)
                 return parsed.get("results", [])
 
-            if response.status_code in [429, 500, 502, 503, 504]:
-                wait_seconds = 10 * (attempt + 1)
-                log.warning(f"OpenRouter temporary error {response.status_code}. Retrying in {wait_seconds}s. {response.text[:500]}")
-                time.sleep(wait_seconds)
-                continue
+            if response.status_code in {401, 403}:
+                log.error(
+                    f"{label} auth error ({response.status_code}); skipping remaining {spec['label']} models. "
+                    f"{response.text[:300]}"
+                )
+                return _AUTH_ERROR
 
-            log.error(f"OpenRouter error: {response.status_code} {response.text[:1000]}")
+            if fast_fail and response.status_code in {429, 503}:
+                log.warning(
+                    f"{label} HTTP {response.status_code}; switching to next model immediately. "
+                    f"{response.text[:300]}"
+                )
+                return None
+
+            if response.status_code in {429, 500, 502, 503, 504}:
+                if attempt + 1 < LLM_MODEL_MAX_RETRIES:
+                    wait_seconds = 10 * (attempt + 1)
+                    log.warning(
+                        f"{label} temporary error {response.status_code}. "
+                        f"Retrying in {wait_seconds}s. {response.text[:500]}"
+                    )
+                    time.sleep(wait_seconds)
+                    continue
+                log.warning(
+                    f"{label} failed after {LLM_MODEL_MAX_RETRIES} attempt(s) "
+                    f"with status {response.status_code}."
+                )
+                return None
+
+            log.error(f"{label} error: {response.status_code} {response.text[:1000]}")
             return None
 
         except Exception as exc:
-            wait_seconds = 10 * (attempt + 1)
-            log.warning(f"OpenRouter exception: {repr(exc)}. Retrying in {wait_seconds}s.")
-            time.sleep(wait_seconds)
+            if attempt + 1 < LLM_MODEL_MAX_RETRIES:
+                wait_seconds = 10 * (attempt + 1)
+                log.warning(f"{label} exception: {repr(exc)}. Retrying in {wait_seconds}s.")
+                time.sleep(wait_seconds)
+            else:
+                log.warning(
+                    f"{label} failed after {LLM_MODEL_MAX_RETRIES} attempt(s): {repr(exc)}"
+                )
 
     return None
 
 
-def _call_gemini_api(system_prompt, user_prompt):
-    if not GEMINI_API_KEY:
-        log.error("Missing GEMINI_API_KEY. Gemini API classification skipped.")
-        return None
+def _run_llm_chain(system_prompt, user_prompt, plan=None):
+    """Execute the flattened (provider, model) chain sequentially until one succeeds."""
+    plan = _get_llm_execution_plan() if plan is None else plan
+    dead_providers = set()
+    prev_provider = None
 
-    payload = {
-        "systemInstruction": {"parts": [{"text": system_prompt.strip()}]},
-        "contents": [
-            {
-                "role": "user",
-                "parts": [{"text": json.dumps(user_prompt, ensure_ascii=False)}],
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.05,
-            "responseMimeType": "application/json",
-        },
-    }
+    for idx, (provider, model) in enumerate(plan):
+        if provider in dead_providers:
+            continue
 
-    headers = {
-        "x-goog-api-key": GEMINI_API_KEY,
-        "Content-Type": "application/json",
-    }
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-
-    for attempt in range(3):
-        try:
-            response = requests.post(
-                url,
-                headers=headers,
-                json=payload,
-                timeout=90,
-            )
-
-            if response.status_code == 200:
-                data = response.json()
-                candidates_resp = data.get("candidates") or []
-                parts = (
-                    (candidates_resp[0].get("content") or {}).get("parts") or []
-                    if candidates_resp
-                    else []
+        has_more = any(p not in dead_providers for p, _ in plan[idx + 1:])
+        spec = _provider_spec(provider)
+        if prev_provider is not None:
+            if provider != prev_provider:
+                log.warning(
+                    f"Primary LLM provider exhausted; failing over to {spec['label']} [{model}] ({idx + 1}/{len(plan)})."
                 )
-                text_parts = [
-                    part.get("text", "")
-                    for part in parts
-                    if isinstance(part, dict) and part.get("text") and not part.get("thought")
-                ]
-                text = "".join(text_parts)
-                if not text and parts:
-                    text = "".join(
-                        part.get("text", "")
-                        for part in parts
-                        if isinstance(part, dict) and part.get("text")
-                    )
+            else:
+                log.warning(
+                    f"Trying next {spec['label']} model [{model}] ({idx + 1}/{len(plan)})."
+                )
+        prev_provider = provider
 
-                if DEBUG_LLM:
-                    log.debug(f"Gemini raw response:\n{text[:2500]}")
+        results = _call_llm_model(
+            provider,
+            model,
+            system_prompt,
+            user_prompt,
+            fast_fail=has_more,
+        )
+        if results is _AUTH_ERROR:
+            dead_providers.add(provider)
+            continue
+        if results is not None:
+            return results
 
-                parsed = parse_llm_json(text, provider_name="Gemini")
-                return parsed.get("results", [])
-
-            if response.status_code in [429, 500, 502, 503, 504]:
-                wait_seconds = 10 * (attempt + 1)
-                log.warning(f"Gemini temporary error {response.status_code}. Retrying in {wait_seconds}s. {response.text[:500]}")
-                time.sleep(wait_seconds)
-                continue
-
-            log.error(f"Gemini error: {response.status_code} {response.text[:1000]}")
-            return None
-
-        except Exception as exc:
-            wait_seconds = 10 * (attempt + 1)
-            log.warning(f"Gemini exception: {repr(exc)}. Retrying in {wait_seconds}s.")
-            time.sleep(wait_seconds)
-
+    log.error(
+        "All configured LLM models failed (%s). Batch will be requeued "
+        "(capped by MAX_ITEM_RETRIES, currently %s)." % (_active_llm_label(), MAX_ITEM_RETRIES)
+    )
     return None
 
 
 def classify_batch(candidates):
-    provider_chain = _get_llm_provider_chain()
-    has_any_key = any(
-        (p == "openrouter" and OPENROUTER_API_KEY) or (p == "gemini" and GEMINI_API_KEY)
-        for p in provider_chain
-    )
-    if not has_any_key:
+    plan = _get_llm_execution_plan()
+    if not plan:
         log.error(
-            "Missing API key for configured LLM provider(s) (%s). Classification skipped; batch will be requeued "
+            "Missing valid API key for configured LLM provider(s) (%s). Classification skipped; batch will be requeued "
             "(capped by MAX_ITEM_RETRIES, currently %s)." % (_active_llm_label(), MAX_ITEM_RETRIES)
         )
         return None
@@ -1832,21 +1966,7 @@ Return only valid JSON using this schema:
         "items": compact_items,
     }
 
-    for idx, provider in enumerate(provider_chain):
-        if idx > 0:
-            log.warning(f"Primary LLM provider failed; falling back to {_provider_display_name(provider)}.")
-        if provider == "gemini":
-            results = _call_gemini_api(system_prompt, user_prompt)
-        else:
-            results = _call_openrouter_api(system_prompt, user_prompt)
-        if results is not None:
-            return results
-
-    log.error(
-        "All configured LLM providers failed (%s). Batch will be requeued "
-        "(capped by MAX_ITEM_RETRIES, currently %s)." % (_active_llm_label(), MAX_ITEM_RETRIES)
-    )
-    return None
+    return _run_llm_chain(system_prompt, user_prompt, plan=plan)
 
 
 def classify_and_insert(candidates):
@@ -2172,12 +2292,14 @@ def log_flush_heartbeat():
 
 
 def print_config():
+    chain = _get_llm_provider_chain(warn=True)
     log.info("Configuration:")
     log.info(f"DB_PATH: {DB_PATH}")
-    log.info(f"LLM_PROVIDER: {LLM_PROVIDER} | LLM_FALLBACK_PROVIDER: {LLM_FALLBACK_PROVIDER or 'none'}")
+    log.info(f"LLM_PROVIDER: {chain[0]} | LLM_FALLBACK_PROVIDER: {(chain[1] if len(chain) > 1 else 'none')}")
     log.info(f"Active LLM chain: {_active_llm_label()}")
-    log.info(f"OPENROUTER_MODEL: {OPENROUTER_MODEL}")
-    log.info(f"GEMINI_MODEL: {GEMINI_MODEL}")
+    log.info(f"OPENROUTER_MODEL sequence: {' -> '.join(_provider_spec('openrouter')['models'])}")
+    log.info(f"GEMINI_MODEL sequence: {' -> '.join(_provider_spec('gemini')['models'])}")
+    log.info(f"LLM_MODEL_MAX_RETRIES: {LLM_MODEL_MAX_RETRIES}")
     log.info(f"FETCH_MINUTES: {FETCH_MINUTES} (fetch and flush now run on independent timers)")
     log.info(f"MAX_CANDIDATES_PER_RUN: {MAX_CANDIDATES_PER_RUN}")
     log.info(f"MAX_CANDIDATES_PER_FLUSH: {MAX_CANDIDATES_PER_FLUSH}")
@@ -2201,8 +2323,8 @@ def print_config():
     log.info(f"ENABLE_SEC_EDGAR: {ENABLE_SEC_EDGAR} forms: {SEC_FORMS} lookback_days: {SEC_LOOKBACK_DAYS} max_items: {SEC_MAX_ITEMS_PER_FETCH}")
     log.info(f"Telegram token found: {bool(TELEGRAM_BOT_TOKEN)}")
     log.info(f"Telegram chat found: {bool(TELEGRAM_CHAT_ID)}")
-    log.info(f"OpenRouter key found: {bool(OPENROUTER_API_KEY)}")
-    log.info(f"Gemini key found: {bool(GEMINI_API_KEY)}")
+    log.info(f"OpenRouter key found: {_is_real_api_key(OPENROUTER_API_KEY)}")
+    log.info(f"Gemini key found: {_is_real_api_key(GEMINI_API_KEY)}")
 
 
 def main():
