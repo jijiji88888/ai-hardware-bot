@@ -1834,6 +1834,8 @@ def _extract_llm_text(provider, data):
             return "", None
 
         first_candidate = candidates_resp[0]
+        if not isinstance(first_candidate, dict):
+            return "", ("invalid_candidate", str(first_candidate)[:300])
         finish_reason = first_candidate.get("finishReason")
         parts = (first_candidate.get("content") or {}).get("parts") or []
         text_parts = [
@@ -1877,11 +1879,12 @@ def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False
             )
 
             # Fallback transparently if a specific Gemini model variant rejects responseSchema with HTTP 400
+            err_body_lower = (response.text or "").lower()
             if (
                 provider == "gemini"
                 and response.status_code == 400
                 and "responseSchema" in (payload.get("generationConfig") or {})
-                and "schema" in (response.text or "").lower()
+                and any(tok in err_body_lower for tok in ("schema", "controlled generation", "structured"))
             ):
                 log.info(f"{label} rejected responseSchema (HTTP 400); retrying once without responseSchema.")
                 payload["generationConfig"].pop("responseSchema", None)

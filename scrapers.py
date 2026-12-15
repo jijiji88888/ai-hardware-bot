@@ -592,6 +592,13 @@ def _xml_local_name(tag):
     return tag.rsplit("}", 1)[-1].lower()
 
 
+def _sitemap_url_numbers(url):
+    """Extract numeric components from a sitemap URL path for newest-first tie-breaking
+    (e.g. post-sitemap45.xml > post-sitemap9.xml > post-sitemap.xml)."""
+    path = urlsplit(str(url or "")).path
+    return tuple(int(n) for n in re.findall(r"\d+", path))
+
+
 def _parse_sitemap_document(xml_text):
     """Parse XML sitemap (<urlset> or <sitemapindex>) via stdlib ElementTree without
     triggering BeautifulSoup's XMLParsedAsHTMLWarning. Falls back to warning-suppressed
@@ -619,23 +626,27 @@ def _parse_sitemap_document(xml_text):
                     child_sitemaps.append((loc, lastmod))
             elif local == "url":
                 loc = ""
-                title = ""
-                pub_date = ""
-                for child in elem.iter():
+                lastmod = ""
+                news_title = ""
+                news_pub_date = ""
+                for child in elem:
                     cname = _xml_local_name(child.tag)
-                    text = (child.text or "").strip()
-                    if not text:
-                        continue
-                    if cname == "loc" and not loc:
-                        loc = text
-                    elif cname == "title" and not title:
-                        title = clean_scraped_title(text)
-                    elif cname == "publication_date" and not pub_date:
-                        pub_date = _clean_text(text)
-                    elif cname == "lastmod" and not pub_date:
-                        pub_date = _clean_text(text)
+                    if cname == "loc" and child.text and not loc:
+                        loc = child.text.strip()
+                    elif cname == "lastmod" and child.text and not lastmod:
+                        lastmod = _clean_text(child.text)
+                    elif cname == "news":
+                        for news_child in child.iter():
+                            nname = _xml_local_name(news_child.tag)
+                            ntext = (news_child.text or "").strip()
+                            if not ntext:
+                                continue
+                            if nname == "title" and not news_title:
+                                news_title = clean_scraped_title(ntext)
+                            elif nname == "publication_date" and not news_pub_date:
+                                news_pub_date = _clean_text(ntext)
                 if loc:
-                    url_entries.append((loc, title, pub_date))
+                    url_entries.append((loc, news_title, news_pub_date or lastmod))
         return child_sitemaps, url_entries
     except ET.ParseError:
         pass
@@ -646,22 +657,30 @@ def _parse_sitemap_document(xml_text):
         soup = BeautifulSoup(cleaned, "html.parser")
 
     for sm_tag in soup.find_all("sitemap"):
-        loc_tag = sm_tag.find("loc")
+        loc_tag = sm_tag.find("loc", recursive=False)
         if loc_tag and loc_tag.get_text().strip():
-            lastmod_tag = sm_tag.find("lastmod")
+            lastmod_tag = sm_tag.find("lastmod", recursive=False)
             lastmod = _clean_text(lastmod_tag.get_text()) if lastmod_tag else ""
             child_sitemaps.append((loc_tag.get_text().strip(), lastmod))
 
     for url_tag in soup.find_all("url"):
-        loc_tag = url_tag.find("loc")
+        loc_tag = url_tag.find("loc", recursive=False)
         if not loc_tag or not loc_tag.get_text().strip():
             continue
         loc = loc_tag.get_text().strip()
-        title_tag = url_tag.find("news:title") or url_tag.find("title")
-        title = clean_scraped_title(title_tag.get_text()) if title_tag and title_tag.get_text().strip() else ""
-        pub_tag = url_tag.find("news:publication_date") or url_tag.find("lastmod")
-        pub_date = _clean_text(pub_tag.get_text()) if pub_tag else ""
-        url_entries.append((loc, title, pub_date))
+        news_tag = url_tag.find("news:news", recursive=False) or url_tag.find("news", recursive=False)
+        title = ""
+        news_pub = ""
+        if news_tag:
+            title_tag = news_tag.find("news:title") or news_tag.find("title")
+            if title_tag and title_tag.get_text().strip():
+                title = clean_scraped_title(title_tag.get_text())
+            pub_tag = news_tag.find("news:publication_date") or news_tag.find("publication_date")
+            if pub_tag and pub_tag.get_text().strip():
+                news_pub = _clean_text(pub_tag.get_text())
+        lastmod_tag = url_tag.find("lastmod", recursive=False)
+        lastmod = _clean_text(lastmod_tag.get_text()) if lastmod_tag else ""
+        url_entries.append((loc, title, news_pub or lastmod))
 
     return child_sitemaps, url_entries
 
@@ -688,17 +707,23 @@ def _scrape_xml_sitemap(sitemap_urls, label, url_pattern, max_items, normalize_u
             child_sitemaps, url_entries = _parse_sitemap_document(xml_text)
 
             if child_sitemaps:
-                # Prioritize news/blog/post child sitemaps and most recently modified ones first
+                # Prioritize news/blog/post child sitemaps, newest lastmod, and highest numeric index first
                 child_sitemaps.sort(
                     key=lambda entry: (
                         1 if re.search(r"(?:news|blog|post|article)", entry[0], re.IGNORECASE) else 0,
                         entry[1] or "",
+                        _sitemap_url_numbers(entry[0]),
                     ),
                     reverse=True,
                 )
-                for child_loc, _ in child_sitemaps[:max_fetches]:
-                    if child_loc not in visited and child_loc not in pending:
-                        pending.append(child_loc)
+                prioritized_children = [
+                    child_loc
+                    for child_loc, _ in child_sitemaps[:max_fetches]
+                    if child_loc not in visited
+                ]
+                if prioritized_children:
+                    prioritized_set = set(prioritized_children)
+                    pending = prioritized_children + [u for u in pending if u not in prioritized_set]
 
             for raw_loc, raw_title, raw_pub in url_entries:
                 loc = normalize_url_fn(raw_loc)
