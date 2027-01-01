@@ -1,5 +1,6 @@
 import calendar
 import os
+import random
 import time
 import json
 import html
@@ -341,6 +342,8 @@ _last_flush_time: dt.datetime = None  # type: ignore[assignment]
 _llm_backoff_until = None
 _llm_consecutive_outages = 0
 _last_llm_outage_alert_at = None
+_llm_outage_announced = False
+_last_verdict_at = None
 
 FEED_FAILURE_STATE: dict = {}
 FEED_CACHE_HEADERS: dict = {}
@@ -2137,6 +2140,10 @@ SUPPORTED_LLM_PROVIDERS = {"openrouter", "gemini"}
 DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4-flash"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 _AUTH_ERROR = object()
+_REFUSED = object()  # a model answered, but declines this content
+
+_GEMINI_REFUSALS = {"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "LANGUAGE"}
+_REFUSAL_HINTS = ("flagged", "moderation", "content_filter", "content exists risk", "content policy")
 
 GEMINI_RESPONSE_SCHEMA = {
     "type": "OBJECT",
@@ -2380,6 +2387,12 @@ def _build_llm_request(provider, model, api_key, system_prompt, user_prompt, use
     )
 
 
+def _is_refusal(code, message):
+    return code == "refused" or (
+        str(code) in {"400", "403"} and any(hint in str(message).lower() for hint in _REFUSAL_HINTS)
+    )
+
+
 def _extract_llm_text(provider, data):
     """Return (text, embedded_error) where embedded_error is (code, message) or None."""
     if not isinstance(data, dict):
@@ -2396,13 +2409,15 @@ def _extract_llm_text(provider, data):
             feedback = data.get("promptFeedback") or {}
             block_reason = feedback.get("blockReason")
             if block_reason:
-                return "", ("blocked", f"Gemini promptFeedback blockReason={block_reason}")
+                return "", ("refused", f"Gemini promptFeedback blockReason={block_reason}")
             return "", None
 
         first_candidate = candidates_resp[0]
         if not isinstance(first_candidate, dict):
             return "", ("invalid_candidate", str(first_candidate)[:300])
         finish_reason = first_candidate.get("finishReason")
+        if finish_reason in _GEMINI_REFUSALS:
+            return "", ("refused", f"Gemini finishReason={finish_reason}")
         parts = (first_candidate.get("content") or {}).get("parts") or []
         text_parts = [
             part.get("text", "")
@@ -2423,6 +2438,8 @@ def _extract_llm_text(provider, data):
         return joined, None
 
     choices = data.get("choices") or []
+    if choices and choices[0].get("finish_reason") == "content_filter":
+        return "", ("refused", "finish_reason=content_filter")
     content = (choices[0].get("message") or {}).get("content") if choices else ""
     return (content or ""), None
 
@@ -2464,6 +2481,9 @@ def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False
                 text, embedded_err = _extract_llm_text(provider, response.json())
                 if embedded_err:
                     err_code, err_msg = embedded_err
+                    if _is_refusal(err_code, err_msg):
+                        log.warning(f"{label} declined the content of this batch. {err_msg}")
+                        return _REFUSED
                     if str(err_code) in {"401", "403"}:
                         log.error(
                             f"{label} auth error ({err_code}); skipping remaining {spec['label']} models. {err_msg}"
@@ -2481,6 +2501,10 @@ def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False
 
                 parsed = parse_llm_json(text, provider_name=label)
                 return parsed.get("results", [])
+
+            if _is_refusal(response.status_code, response.text):
+                log.warning(f"{label} declined the content of this batch. {response.text[:300]}")
+                return _REFUSED
 
             if response.status_code in {401, 403}:
                 log.error(
@@ -2528,9 +2552,13 @@ def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False
 
 
 def _run_llm_chain(system_prompt, user_prompt, plan=None):
-    """Execute the flattened (provider, model) chain sequentially until one succeeds."""
+    """Execute the flattened (provider, model) chain sequentially until one succeeds.
+
+    Returns its results, _REFUSED if a model answered but declined the content, or None if none could be used.
+    """
     plan = _get_llm_execution_plan() if plan is None else plan
     dead_providers = set()
+    refused = False
     prev_provider = None
 
     for idx, (provider, model) in enumerate(plan):
@@ -2560,9 +2588,14 @@ def _run_llm_chain(system_prompt, user_prompt, plan=None):
         if results is _AUTH_ERROR:
             dead_providers.add(provider)
             continue
+        if results is _REFUSED:
+            refused = True
+            continue
         if results is not None:
             return results
 
+    if refused:
+        return _REFUSED
     log.error(
         "All configured LLM models failed (%s). Batch will be preserved in queue for backoff retry."
         % (_active_llm_label(),)
@@ -2659,27 +2692,86 @@ Return only valid JSON using this schema:
     return _run_llm_chain(system_prompt, user_prompt, plan=plan)
 
 
+def _store_verdict(original, result):
+    """Write the LLM's verdict on one story to SQLite. Returns True if it became a new item."""
+    relevant = result is not None and safe_bool(result.get("relevant"))
+    score = 0.0
+    if relevant:
+        score = parse_valid_score(result.get("score"))
+        if score is None:
+            raise ValueError(f"LLM gave the score {result.get('score')!r}, which is not between 0 and 10")
+
+    if not relevant or score < LLM_MIN_SCORE:
+        rej_status = "rejected_stub" if substantive_summary_len(original) < 80 else "rejected"
+        mark_url_processed(original, rej_status)
+        return False
+
+    cap = LLM_TEXT_FIELD_MAX_CHARS
+    item = {
+        **original,
+        "category": clean_text(result.get("category", ""))[:cap],
+        "hardware_domain": clean_text(result.get("hardware_domain", ""))[:cap],
+        "bottleneck_addressed": clean_text(result.get("bottleneck_addressed", ""))[:cap],
+        "specific_tech": clean_text(result.get("specific_tech", ""))[:cap],
+        "relevance_score": score,
+        "why_it_matters": clean_text(result.get("why_it_matters", ""))[:cap],
+        "ai_revolution_thesis": clean_text(result.get("ai_revolution_thesis", ""))[:cap],
+        "telegram_summary": clean_text(result.get("telegram_summary", ""))[:cap],
+        "raw_llm_json": storable_text(json.dumps(result, ensure_ascii=False)),
+    }
+    inserted = insert_item(item, sent_alert=0, digest_sent=0)
+    mark_url_processed(original, "accepted")
+    return inserted
+
+
 def classify_and_insert(candidates):
+    """Classify the stories in batches and store the verdicts.
+
+    A batch that fails is halved and tried again after the others, until the one story that the LLM declines or
+    can't handle stands alone. That story lands in suspect_items and uses up a retry. Three failures in a row (eight
+    if it already judged something in this flush) mean that the LLM itself is down: everything left lands in
+    failed_items and keeps its retries.
+    """
+    global _last_verdict_at
     inserted_count = 0
     processed_count = 0
+    failures_in_a_row = 0
     failed_items = []
+    suspect_items = []
     processed_urls = []
-
-    batches = list(chunk_list(candidates, LLM_BATCH_SIZE))
-    total_batches = len(batches)
     llm_label = _active_llm_label()
 
-    for i, batch in enumerate(batches, 1):
-        log.info(f"Processing batch {i}/{total_batches} with {llm_label} ({len(batch)} items)...")
+    # A story that failed before goes alone, so that it can't hold up others again.
+    batches = deque(chunk_list([item for item in candidates if not item.get("_retry_count")], LLM_BATCH_SIZE))
+    batches.extend([item] for item in candidates if item.get("_retry_count"))
+
+    while batches:
+        batch = batches.popleft()
+        log.info(f"Processing batch of {len(batch)} item(s) with {llm_label}; {len(batches)} more to go...")
 
         results = classify_batch(batch)
-        if results is None:
-            failed_items.extend(batch)
-            if processed_count == 0 and i < total_batches:
-                for rem_batch in batches[i:]:
-                    failed_items.extend(rem_batch)
-                break
+        if results is None or results is _REFUSED:
+            # Declined content is the story's own fault only while the LLM takes other stories.
+            declined = results is _REFUSED and (
+                processed_count > 0
+                or (_last_verdict_at is not None and utc_now() - _last_verdict_at < dt.timedelta(hours=1))
+            )
+            if not declined:
+                failures_in_a_row += 1
+                if failures_in_a_row >= (8 if processed_count > 0 else 3):
+                    for left_over in (batch, *batches):
+                        failed_items.extend(left_over)
+                    break
+            if len(batch) > 1:
+                half = len(batch) // 2
+                batches.extend([batch[:half], batch[half:]])
+            elif declined or processed_count > 0:
+                suspect_items.extend(batch)
+            else:
+                batches.append(batch)
             continue
+        failures_in_a_row = 0
+        _last_verdict_at = utc_now()
 
         result_by_index = {}
         for result in results:
@@ -2693,63 +2785,31 @@ def classify_and_insert(candidates):
                 result_by_index[index] = result
 
         for index, original in enumerate(batch):
-            result = result_by_index.get(index)
-            processed_urls.append(original.get("url", ""))
-
-            if result is None:
-                rej_status = "rejected_stub" if substantive_summary_len(original) < 80 else "rejected"
-                mark_url_processed(original, rej_status)
-                processed_count += 1
+            try:
+                inserted_count += _store_verdict(original, result_by_index.get(index))
+            except Exception as exc:
+                log.error(f"No verdict stored for {original.get('url', '')}: {redact_secrets(repr(exc))}")
+                connect_db().rollback()
+                suspect_items.append(original)
                 continue
-
-            parsed_score = parse_valid_score(result.get("score"))
-            if parsed_score is None:
-                log.warning(
-                    f"LLM returned out-of-range/invalid score {result.get('score')!r} "
-                    f"for {original.get('url', '')}; rejecting item."
-                )
-                score = 0.0
-                relevant = False
-            else:
-                score = parsed_score
-                relevant = safe_bool(result.get("relevant"))
             processed_count += 1
-
-            if not relevant or score < LLM_MIN_SCORE:
-                rej_status = "rejected_stub" if substantive_summary_len(original) < 80 else "rejected"
-                mark_url_processed(original, rej_status)
-                continue
-
-            cap = LLM_TEXT_FIELD_MAX_CHARS
-            item = {
-                **original,
-                "category": clean_text(result.get("category", ""))[:cap],
-                "hardware_domain": clean_text(result.get("hardware_domain", ""))[:cap],
-                "bottleneck_addressed": clean_text(result.get("bottleneck_addressed", ""))[:cap],
-                "specific_tech": clean_text(result.get("specific_tech", ""))[:cap],
-                "relevance_score": score,
-                "why_it_matters": clean_text(result.get("why_it_matters", ""))[:cap],
-                "ai_revolution_thesis": clean_text(result.get("ai_revolution_thesis", ""))[:cap],
-                "telegram_summary": clean_text(result.get("telegram_summary", ""))[:cap],
-                "raw_llm_json": storable_text(json.dumps(result, ensure_ascii=False)),
-            }
-
-            if insert_item(item, sent_alert=0, digest_sent=0):
-                inserted_count += 1
-
-            mark_url_processed(original, "accepted")
+            processed_urls.append(original.get("url", ""))
 
         time.sleep(2)
 
     if processed_urls:
         db_remove_pending(processed_urls)
 
-    flush_pending_alerts()
+    try:
+        flush_pending_alerts()
+    except Exception as exc:
+        log.error(f"Alerts stay pending: {redact_secrets(repr(exc))}")
 
     return {
         "inserted": inserted_count,
         "processed": processed_count,
         "failed_items": failed_items,
+        "suspect_items": suspect_items,
     }
 
 
@@ -2982,26 +3042,27 @@ def requeue_failed_items(items, max_retries=None, is_outage=False):
 
 
 def _notify_llm_outage_if_due(queue_depth):
-    global _last_llm_outage_alert_at
+    global _last_llm_outage_alert_at, _llm_outage_announced
     now = utc_now()
     if (
         _last_llm_outage_alert_at is not None
         and (now - _last_llm_outage_alert_at).total_seconds() < LLM_OUTAGE_ALERT_MINUTES * 60
     ):
         return
-    _last_llm_outage_alert_at = now
-    send_telegram(
+    sent = send_telegram(
         f"⚠️ <b>AI Hardware Bot LLM Outage</b>\n"
         f"All configured models failed ({html_escape(_active_llm_label())}).\n"
         f"{queue_depth} item(s) preserved in SQLite queue (TTL {QUEUE_ITEM_TTL_HOURS}h); retrying after backoff."
     )
+    if sent:
+        _last_llm_outage_alert_at = now
+        _llm_outage_announced = True
 
 
 def _notify_llm_recovery_if_needed():
-    global _last_llm_outage_alert_at
-    if _last_llm_outage_alert_at is not None:
-        _last_llm_outage_alert_at = None
-        send_telegram("✅ <b>AI Hardware Bot LLM Recovered</b>\nClassification resumed normally.")
+    global _llm_outage_announced
+    if _llm_outage_announced and send_telegram("✅ <b>AI Hardware Bot LLM Recovered</b>\nClassification resumed normally."):
+        _llm_outage_announced = False
 
 
 def flush_queue():
@@ -3016,33 +3077,37 @@ def flush_queue():
         del CANDIDATE_QUEUE[:process_count]
         remaining = len(CANDIDATE_QUEUE)
 
-    ts = utc_now().strftime("%H:%M:%S")
+    started_at = utc_now()
+    ts = started_at.strftime("%H:%M:%S")
     llm_label = _active_llm_label()
     log.info(f"[{ts}] Flushing {len(batch)} item(s) through {llm_label}. Remaining queued: {remaining}")
 
     result = classify_and_insert(batch)
 
     failed_items = result.get("failed_items", [])
+    suspect_items = result.get("suspect_items", [])
     inserted = result.get("inserted", 0)
     processed = result.get("processed", 0)
     is_outage = bool(processed == 0 and failed_items)
 
+    if suspect_items:
+        requeued = requeue_failed_items(suspect_items)
+        log.warning(f"Requeued {requeued}/{len(suspect_items)} item(s) without a usable verdict for another try.")
     if failed_items:
-        requeued = requeue_failed_items(failed_items, is_outage=is_outage)
-        log.warning(
-            f"Requeued {requeued}/{len(failed_items)} failed item(s) for later retry"
-            f"{' (LLM outage preserved)' if is_outage else ''}."
-        )
+        requeued = requeue_failed_items(failed_items, is_outage=True)
+        log.warning(f"Requeued {requeued}/{len(failed_items)} item(s); the LLM could not be reached.")
 
     if is_outage:
         _llm_consecutive_outages += 1
         backoff_sec = min(900, LLM_FAILURE_BACKOFF_SECONDS * (2 ** min(_llm_consecutive_outages - 1, 3)))
-        _llm_backoff_until = utc_now() + dt.timedelta(seconds=backoff_sec)
+        backoff_sec = int(backoff_sec * random.uniform(0.7, 1))  # out of step with limits that reset every minute
+        _llm_backoff_until = started_at + dt.timedelta(seconds=backoff_sec)
+        waiting = f"{len(CANDIDATE_QUEUE)}{'+' if QUEUE_OVERFLOW.is_set() else ''}"
         log.error(
             f"Total LLM failure ({_llm_consecutive_outages} consecutive). "
-            f"Pausing queue flushes for {backoff_sec}s; {len(CANDIDATE_QUEUE)} item(s) preserved."
+            f"Next try {backoff_sec}s after this one began; {waiting} item(s) preserved."
         )
-        _notify_llm_outage_if_due(len(CANDIDATE_QUEUE))
+        _notify_llm_outage_if_due(waiting)
     elif processed > 0:
         _llm_consecutive_outages = 0
         _llm_backoff_until = None
@@ -3055,7 +3120,7 @@ def flush_queue():
 
     _last_flush_time = utc_now()
     touch_healthcheck()
-    return {"processed": processed, "inserted": inserted, "failed": len(failed_items), "outage": is_outage}
+    return {"processed": processed, "inserted": inserted, "failed": len(failed_items) + len(suspect_items), "outage": is_outage}
 
 
 def drain_queue(max_flushes=None):

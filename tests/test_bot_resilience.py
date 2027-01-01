@@ -27,6 +27,8 @@ class TestHardwareBotResilience(unittest.TestCase):
         app._llm_backoff_until = None
         app._llm_consecutive_outages = 0
         app._last_llm_outage_alert_at = None
+        app._llm_outage_announced = False
+        app._last_verdict_at = None
         app._last_arxiv_fetch_at = None
         app.init_db()
 
@@ -92,6 +94,71 @@ class TestHardwareBotResilience(unittest.TestCase):
         app.SEEN_URLS_CACHE.clear()
         app.SEEN_FINGERPRINTS_CACHE.clear()
         self.assertEqual(app.load_pending_queue(), 4)
+
+    def _judge(self, titles, answer):
+        """Flush until nothing is left. answer(batch) stands in for the LLM. Returns status -> number of stories."""
+        items = [
+            {"title": title, "url": f"https://example.com/judge-{n}", "raw_summary": "Measured figures. " * 10}
+            for n, title in enumerate(titles)
+        ]
+        app.db_enqueue_pending(items)
+        app.CANDIDATE_QUEUE.extend(items)
+        with patch.object(app, "classify_batch", side_effect=answer), patch.object(app.time, "sleep"), patch.object(
+            app, "send_telegram", return_value=True
+        ) as self.telegram:
+            app.drain_queue()
+            app.drain_queue()  # one call stops after a few flushes
+        return dict(app.connect_db().execute("SELECT status, count(*) FROM processed_urls GROUP BY status").fetchall())
+
+    def test_story_the_llm_declines_does_not_hold_up_the_others(self):
+        def answer(batch):
+            if any(item["title"] == "declined" for item in batch):
+                return app._REFUSED
+            return [{"index": n, "relevant": True, "score": 7.2} for n in range(len(batch))]
+
+        titles = [f"Story number {n}" for n in range(11)]
+        self.assertEqual(self._judge([*titles[:3], "declined", *titles[3:]], answer), {"accepted": 11, "failed_permanent": 1})
+        self.telegram.assert_not_called()
+
+    def test_story_that_breaks_the_answer_does_not_hold_up_the_others(self):
+        def answer(batch):
+            if any(item["title"] == "breaks the answer" for item in batch):
+                return None
+            return [{"index": n, "relevant": True, "score": 7.2} for n in range(len(batch))]
+
+        titles = [f"Story number {n}" for n in range(11)]
+        self.assertEqual(self._judge([*titles[:3], "breaks the answer", *titles[3:]], answer), {"accepted": 11})
+
+    def test_story_with_an_invalid_score_is_asked_again(self):
+        scores = iter([85, "8/10", 7.2])
+        self.assertEqual(
+            self._judge(["Story"], lambda batch: [{"index": 0, "relevant": True, "score": next(scores)}]), {"accepted": 1}
+        )
+
+    def test_one_outage_and_one_recovery_message_per_hour(self):
+        with patch.object(app, "send_telegram", return_value=True) as telegram:
+            for _ in range(5):
+                app._notify_llm_outage_if_due(3)
+                app._notify_llm_recovery_if_needed()
+        self.assertEqual(telegram.call_count, 2)
+
+    def test_outage_and_recovery_messages_are_repeated_until_telegram_takes_them(self):
+        with patch.object(app, "send_telegram", side_effect=[False, True, False, True]) as telegram:
+            for _ in range(3):
+                app._notify_llm_outage_if_due(3)
+            for _ in range(3):
+                app._notify_llm_recovery_if_needed()
+        self.assertEqual(telegram.call_count, 4)
+
+    def test_declined_content_is_told_apart_from_an_outage(self):
+        answer = {"candidates": [{"finishReason": "PROHIBITED_CONTENT"}]}
+        self.assertTrue(app._is_refusal(*app._extract_llm_text("gemini", answer)[1]))
+        answer = {"choices": [{"finish_reason": "content_filter", "message": {"content": ""}}]}
+        self.assertTrue(app._is_refusal(*app._extract_llm_text("openrouter", answer)[1]))
+        self.assertTrue(app._is_refusal(400, "Content Exists Risk"))
+        self.assertTrue(app._is_refusal(403, "Your input was flagged"))
+        self.assertFalse(app._is_refusal(400, "API key not valid"))
+        self.assertFalse(app._is_refusal(503, "The model is overloaded"))
 
     def test_alert_overflow_stays_pending_and_digest_isolates_poison_item(self):
         orig_max = app.MAX_ALERTS_PER_FLUSH
