@@ -1,3 +1,4 @@
+import calendar
 import os
 import time
 import json
@@ -538,6 +539,12 @@ def _update_feed_cache_headers(feed_url, response_headers):
         }
 
 
+def _forget_feed_cache_headers(feed_url):
+    """Ask for the whole feed next time, not only if it changed."""
+    with _feed_state_lock:
+        FEED_CACHE_HEADERS.pop(feed_url, None)
+
+
 def ensure_db_directory():
     directory = os.path.dirname(DB_PATH)
     if directory:
@@ -861,15 +868,18 @@ def processed_fingerprint_exists(content_fingerprint, item=None):
     return True
 
 
-def is_url_known(url):
-    """Fast check used by RSS pagination to skip already-processed entries without wasting cap slots."""
+def is_url_known(url, item=None):
+    """Fast check used by RSS pagination to skip already-processed entries without wasting cap slots.
+
+    With the item, a story that was judged by its headline alone counts as new once its text is there.
+    """
     norm = normalize_url(url)
     if not norm:
         return True
     with _queue_lock:
-        if cache_entry_blocks(SEEN_URLS_CACHE.get(norm)):
+        if cache_entry_blocks(SEEN_URLS_CACHE.get(norm), item=item):
             return True
-    return processed_url_exists(norm)
+    return processed_url_exists(norm, item=item)
 
 
 def mark_url_processed(item, status):
@@ -1566,6 +1576,7 @@ def _fetch_rss_feed_document(feed_url, source_label=None):
 
     feed = None
     raw_content = None
+    response_headers = None
     live_status = None
     not_modified = False
 
@@ -1591,7 +1602,7 @@ def _fetch_rss_feed_document(feed_url, source_label=None):
             _update_feed_cache_headers(feed_url, getattr(response, "headers", None))
         elif response.status_code == 200:
             raw_content = response.content
-            _update_feed_cache_headers(feed_url, getattr(response, "headers", None))
+            response_headers = getattr(response, "headers", None)
         else:
             log.warning(f"RSS live fetch failed for {source_label or feed_url}: HTTP {response.status_code}")
     except requests.exceptions.Timeout:
@@ -1604,16 +1615,17 @@ def _fetch_rss_feed_document(feed_url, source_label=None):
         return None, RSSFetchStatus.NOT_MODIFIED
 
     if raw_content:
-        sample_text = raw_content[:2048].decode("utf-8", errors="ignore")
-        if is_block_page(sample_text):
-            log.warning(f"RSS block/challenge page detected for {source_label or feed_url}.")
+        try:
+            feed = feedparser.parse(raw_content)
+            # Only a real feed may be remembered. After an error page with an ETag, every later
+            # "304 Not Modified" would look healthy while no story ever arrives.
+            if feed.entries or (feed.version and not feed.bozo):
+                _update_feed_cache_headers(feed_url, response_headers)
+            elif is_block_page(raw_content[:2048].decode("utf-8", errors="ignore")):
+                log.warning(f"RSS block/challenge page detected for {source_label or feed_url}.")
+        except Exception as exc:
+            log.warning(f"RSS feedparser parsing issue for {feed_url}: {redact_secrets(repr(exc))}")
             feed = None
-        else:
-            try:
-                feed = feedparser.parse(raw_content)
-            except Exception as exc:
-                log.warning(f"RSS feedparser parsing issue for {feed_url}: {redact_secrets(repr(exc))}")
-                feed = None
 
     live_entries_ok = bool(feed and getattr(feed, "entries", None))
     feed_record_result(feed_url, success=live_entries_ok)
@@ -1655,6 +1667,16 @@ def _fetch_rss_feed_document(feed_url, source_label=None):
     return feed, RSSFetchStatus.OK
 
 
+# A feed's first max_items entries are always read. Entries further down must be this young: many blogs keep
+# years of posts in their feed, and these would come out as news as soon as the newest ones are known.
+FEED_BACKLOG_DAYS = 3
+
+
+def _in_feed_backlog(entry):
+    stamp = entry.get("published_parsed") or entry.get("updated_parsed")
+    return bool(stamp) and time.time() - calendar.timegm(stamp) < FEED_BACKLOG_DAYS * 86400
+
+
 def fetch_standard_rss(
     feed_url, source_label=None, source_type="rss", max_items=25, return_result=False
 ):
@@ -1674,16 +1696,21 @@ def fetch_standard_rss(
         else feed_url
     )
     scan_limit = max(max_items * 5, 100)
-    for entry in getattr(feed, "entries", [])[:scan_limit]:
+    for position, entry in enumerate(getattr(feed, "entries", [])[:scan_limit]):
         title = clean_text(entry.get("title", ""))
         link = normalize_url(entry.get("link", ""))
         if not title or not link:
             continue
         valid_entries_seen += 1
-        if is_url_known(link):
+        if position >= max_items and not _in_feed_backlog(entry):
             continue
 
         summary = clean_text(entry.get("summary", entry.get("description", "")))
+        if is_url_known(link, item={"title": title, "raw_summary": summary}):
+            continue
+        if len(items) >= max_items:
+            _forget_feed_cache_headers(feed_url)  # read the rest next round
+            break
         items.append({
             "title": title,
             "url": link,
@@ -1692,8 +1719,6 @@ def fetch_standard_rss(
             "published_at": entry.get("published", entry.get("updated", utc_now().isoformat())),
             "raw_summary": summary[:2200],
         })
-        if len(items) >= max_items:
-            break
 
     final_status = RSSFetchStatus.OK if valid_entries_seen > 0 else RSSFetchStatus.EMPTY
     return RSSFetchResult(items, final_status) if return_result else items
@@ -1719,13 +1744,13 @@ def fetch_standard_rss_2(
     session = requests.Session()
     scan_limit = max(max_items * 5, 100)
 
-    for entry in getattr(feed, "entries", [])[:scan_limit]:
+    for position, entry in enumerate(getattr(feed, "entries", [])[:scan_limit]):
         title = clean_text(entry.get("title", ""))
         link = normalize_url(entry.get("link", ""))
         if not title or not link:
             continue
         valid_entries_seen += 1
-        if is_url_known(link):
+        if position >= max_items and not _in_feed_backlog(entry):
             continue
 
         body = ""
@@ -1733,6 +1758,11 @@ def fetch_standard_rss_2(
             body = clean_text(entry.content[0].get("value", ""))
         if not body:
             body = clean_text(entry.get("summary", entry.get("description", "")))
+        if is_url_known(link, item={"title": title, "raw_summary": body}):
+            continue
+        if len(items) >= max_items:
+            _forget_feed_cache_headers(feed_url)  # read the rest next round
+            break
 
         tags = []
         if "tags" in entry and entry.tags:
@@ -1764,8 +1794,6 @@ def fetch_standard_rss_2(
             "published_at": entry.get("published", entry.get("updated", utc_now().isoformat())),
             "raw_summary": " | ".join(substance) if substance else title,
         })
-        if len(items) >= max_items:
-            break
 
     final_status = RSSFetchStatus.OK if valid_entries_seen > 0 else RSSFetchStatus.EMPTY
     return RSSFetchResult(items, final_status) if return_result else items
