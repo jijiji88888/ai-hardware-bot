@@ -1,6 +1,7 @@
 import datetime as dt
 import os
 import tempfile
+import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import MagicMock, patch
@@ -134,6 +135,56 @@ class TestHardwareBotResilience(unittest.TestCase):
         self.assertEqual(len(captured_urls), 1)
         max_res = int(parse_qs(urlsplit(captured_urls[0]).query)["max_results"][0])
         self.assertLessEqual(max_res, 2000)
+
+    def test_slow_source_is_collected_by_the_next_round(self):
+        release = threading.Event()
+        starts = []
+
+        def slow_source():
+            starts.append(1)
+            if len(starts) > 1:
+                return []
+            release.wait(10)
+            return [{"title": "Late story", "url": "https://example.com/late"}]
+
+        quiet = ("arxiv", "techmeme", "specialist_rss", "supply_chain_rss", "universal_html_scrapers", "sec_edgar")
+        with patch.multiple(
+            app,
+            FETCH_SOURCE_TIMEOUT_SECONDS=0.1,
+            fetch_hackernews=slow_source,
+            **{f"fetch_{name}": list for name in quiet},
+        ):
+            self.assertEqual(app.fetch_all_sources(), [])
+            self.assertEqual(app.fetch_all_sources(), [])
+            self.assertEqual(len(starts), 1, "a source that is still running must not start twice")
+            release.set()
+            app._running_fetches["hackernews"].result(timeout=5)
+            self.assertEqual([item["title"] for item in app.fetch_all_sources()], ["Late story"])
+
+    def test_failed_arxiv_poll_is_repeated_next_round(self):
+        with patch.object(app, "safe_http_get", side_effect=OSError("down")) as get, patch.object(app.time, "sleep"):
+            app.fetch_arxiv()
+            requests_per_round = get.call_count
+            app.fetch_arxiv()
+        self.assertEqual(get.call_count, 2 * requests_per_round)
+
+    def test_refused_github_token_falls_back_to_the_public_feed(self):
+        feed = (
+            b"<rss version='2.0'><channel><item><title>v1.2 released</title>"
+            b"<link>https://github.com/o/r/releases/tag/v1.2</link></item></channel></rss>"
+        )
+        tokens = []
+
+        def get(url, headers, **kwargs):
+            tokens.append(headers.get("Authorization"))
+            return MagicMock(status_code=401 if tokens[-1] else 200, headers={}, content=feed)
+
+        with patch.object(app, "GITHUB_TOKEN", "expired"), patch.object(
+            app, "fetch_rss_with_tls_fallback", side_effect=get
+        ):
+            items = app.fetch_standard_rss("https://github.com/o/r/releases.atom", max_items=5)
+        self.assertEqual(tokens, ["Bearer expired", None])
+        self.assertEqual(len(items), 1)
 
     def test_score_bounds_and_snippet_binary_guard(self):
         self.assertEqual(app.parse_valid_score(7.5), 7.5)

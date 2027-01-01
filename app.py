@@ -11,7 +11,7 @@ import logging
 import threading
 from collections import defaultdict, deque, namedtuple
 from threading import Lock
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl, urlencode as encode_query
 
 import requests
@@ -1395,8 +1395,8 @@ def _fetch_arxiv_atom(url, max_retries=3, timeout=45):
             )
             resp.raise_for_status()
             parsed = feedparser.parse(resp.content)
-            if parsed.bozo and not parsed.entries:
-                raise ValueError(f"feedparser bozo with no entries: {parsed.bozo_exception}")
+            if not parsed.entries:  # also without a parser error: arXiv now and then answers with an empty page
+                raise ValueError(f"arXiv answer has no entries: {parsed.get('bozo_exception')}")
             return parsed.entries
         except Exception as exc:
             last_exc = exc
@@ -1404,7 +1404,7 @@ def _fetch_arxiv_atom(url, max_retries=3, timeout=45):
             if attempt < max_retries - 1:
                 time.sleep(2 ** attempt)
     log.error(f"arXiv combined fetch failed after {max_retries} attempts: {redact_secrets(repr(last_exc))}")
-    return []
+    return None
 
 
 def _parse_arxiv_entry(entry, category):
@@ -1455,7 +1455,9 @@ def fetch_arxiv():
     url = "https://export.arxiv.org/api/query?" + urlencode(params)
 
     raw_entries = _fetch_arxiv_atom(url)
-    if not raw_entries:
+    if raw_entries is None:
+        with _arxiv_poll_lock:
+            _last_arxiv_fetch_at = None  # failed: try again next round instead of after ARXIV_POLL_MINUTES
         return items
 
     buckets = {cat: [] for cat in ARXIV_CATEGORIES}
@@ -1587,6 +1589,9 @@ def _fetch_rss_feed_document(feed_url, source_label=None):
 
     try:
         response = fetch_rss_with_tls_fallback(feed_url, request_headers, timeout=25)
+        if response.status_code in (401, 403, 404) and request_headers.pop("Authorization", None):
+            log.warning(f"GitHub refused GITHUB_TOKEN for {source_label or feed_url}; reading the public feed without it.")
+            response = fetch_rss_with_tls_fallback(feed_url, request_headers, timeout=25)
         live_status = response.status_code
         if response.status_code == 304:
             not_modified = True
@@ -2707,8 +2712,33 @@ def classify_and_insert(candidates):
 # =========================
 
 
+_fetch_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="fetch")
+_running_fetches: dict = {}  # fetcher name -> Future
+
+
+def _collect_finished_fetches() -> list:
+    """Hand over the stories of every fetcher that is done, including those started in an earlier round."""
+    collected = []
+    for name, future in list(_running_fetches.items()):
+        if not future.done():
+            continue
+        del _running_fetches[name]
+        try:
+            items = future.result()
+            log.info(f"fetch_{name}: {len(items)} items")
+            collected.extend(items)
+        except Exception as exc:
+            log.error(f"fetch_{name} crash: {redact_secrets(repr(exc))}")
+    return collected
+
+
 def fetch_all_sources() -> list:
-    """Run every enabled fetcher concurrently with per-source timeout isolation."""
+    """Run every enabled fetcher concurrently with per-source timeout isolation.
+
+    A fetcher that needs longer than FETCH_SOURCE_TIMEOUT_SECONDS keeps running, and the next round collects
+    its stories. Its feeds already count as read (ETag, HN mark, arXiv poll time), so the sources would not
+    offer these stories again. Until it is done it is not started a second time.
+    """
     fetchers = [
         ("arxiv", fetch_arxiv),
         ("hackernews", fetch_hackernews),
@@ -2718,26 +2748,19 @@ def fetch_all_sources() -> list:
         ("html_scraper", fetch_universal_html_scrapers),
         ("sec_edgar", fetch_sec_edgar),
     ]
-    all_items = []
-    pool = ThreadPoolExecutor(max_workers=min(6, len(fetchers)))
-    futures = {pool.submit(fetcher): name for name, fetcher in fetchers}
-    try:
-        for future in as_completed(futures, timeout=FETCH_SOURCE_TIMEOUT_SECONDS):
-            name = futures[future]
-            try:
-                items = future.result()
-                log.info(f"fetch_{name}: {len(items)} items")
-                all_items.extend(items)
-            except Exception as exc:
-                log.error(f"fetch_{name} crash: {redact_secrets(repr(exc))}")
-    except TimeoutError:
-        stuck = [name for fut, name in futures.items() if not fut.done()]
+    all_items = _collect_finished_fetches()
+    started = []
+    for name, fetcher in fetchers:
+        if name not in _running_fetches:
+            _running_fetches[name] = _fetch_pool.submit(fetcher)
+            started.append(_running_fetches[name])
+    wait(started, timeout=FETCH_SOURCE_TIMEOUT_SECONDS)
+    all_items += _collect_finished_fetches()
+    if _running_fetches:
         log.warning(
-            f"fetch_all_sources timed out after {FETCH_SOURCE_TIMEOUT_SECONDS}s; "
-            f"continuing without slow source(s): {', '.join(stuck)}"
+            f"Still fetching after {FETCH_SOURCE_TIMEOUT_SECONDS}s: {', '.join(_running_fetches)}. "
+            "The next round collects their stories."
         )
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
 
     if SEND_RAW_FETCH_JSON and all_items:
         send_raw_json_dump(all_items)
