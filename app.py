@@ -50,7 +50,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("ai_hardware_bot")
 
-_BOT_TOKEN_URL_RE = re.compile(r"(/bot)([^/\s'\"?]+)")
+_BOT_TOKEN_URL_RE = re.compile(r"(/bot)(\d+(?::|%3A)[^/\s'\"?]+)", re.IGNORECASE)
 
 
 def _is_real_api_key(key):
@@ -88,6 +88,8 @@ class SecretRedactionFilter(logging.Filter):
             if scrubbed != rendered:
                 record.msg = scrubbed
                 record.args = ()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
             if record.exc_text:
                 record.exc_text = redact_secrets(record.exc_text)
         except Exception:
@@ -100,6 +102,7 @@ log.addFilter(_secret_filter)
 logging.root.addFilter(_secret_filter)
 for _root_handler in logging.root.handlers:
     _root_handler.addFilter(_secret_filter)
+logging.lastResort.addFilter(_secret_filter)  # prints for loggers without a handler, such as APScheduler's
 
 # =========================
 # Environment helpers
@@ -3226,8 +3229,12 @@ def main():
             f"(queue ≥{QUEUE_FLUSH_LIMIT} or {FORCE_FLUSH_MINUTES} min stale triggers a flush)."
         )
 
-    run_pipeline()
-    send_digest()
+    try:
+        run_pipeline()
+        send_digest()
+    except Exception:
+        # Ending here would restart the container, restore the same queue and fail again.
+        log.exception("First run failed; the scheduler keeps going.")
 
     class SilentExecutorsFilter(logging.Filter):
         def filter(self, record):

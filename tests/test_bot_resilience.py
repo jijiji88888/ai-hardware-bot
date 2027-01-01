@@ -1,5 +1,7 @@
 import datetime as dt
+import logging
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -43,6 +45,29 @@ class TestHardwareBotResilience(unittest.TestCase):
         scrubbed = app.redact_secrets(msg)
         self.assertNotIn("555123:HW_SECRET_TOKEN", scrubbed)
         self.assertIn("/bot<REDACTED>/sendMessage", scrubbed)
+
+    def test_traceback_in_the_log_hides_the_token(self):
+        try:
+            raise OSError("https://api.telegram.org/bot123456:SECRET/sendMessage")
+        except OSError:
+            record = logging.LogRecord("bot", logging.ERROR, __file__, 1, "Job failed", (), sys.exc_info())
+        app.SecretRedactionFilter().filter(record)
+        line = logging.Formatter().format(record)
+        self.assertIn("Traceback", line)
+        self.assertNotIn("SECRET", line)
+
+    def test_redaction_leaves_ordinary_addresses_alone(self):
+        url = "https://example.com/bottleneck/bots?page=2"
+        self.assertEqual(app.redact_secrets(url), url)
+
+    def test_failing_first_run_does_not_stop_the_bot(self):
+        with patch.object(app, "run_pipeline", side_effect=RuntimeError("boom")), patch.object(
+            app, "send_telegram"
+        ), patch.object(app, "BackgroundScheduler") as scheduler, patch.object(
+            app.time, "sleep", side_effect=KeyboardInterrupt
+        ), self.assertLogs(app.log, "ERROR"):
+            app.main()
+        scheduler.return_value.start.assert_called_once()
 
     def test_escape_html_attr_preserves_query_entities_and_quotes(self):
         raw_url = 'https://example.com/fab?a=1&region=tw&section=hbm&copy=1&q="cowos"'
