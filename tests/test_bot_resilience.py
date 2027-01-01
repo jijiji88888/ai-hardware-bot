@@ -1,0 +1,179 @@
+import datetime as dt
+import os
+import tempfile
+import unittest
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import MagicMock, patch
+
+import app
+
+
+class TestHardwareBotResilience(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "test.db")
+        app.DB_PATH = self.db_path
+        if hasattr(app._thread_local, "conn"):
+            try:
+                app._thread_local.conn.close()
+            except Exception:
+                pass
+            app._thread_local.conn = None
+        app.CANDIDATE_QUEUE.clear()
+        app.SEEN_URLS_CACHE.clear()
+        app.SEEN_FINGERPRINTS_CACHE.clear()
+        app.FEED_FAILURE_STATE.clear()
+        app._llm_backoff_until = None
+        app._llm_consecutive_outages = 0
+        app._last_llm_outage_alert_at = None
+        app._last_arxiv_fetch_at = None
+        app.init_db()
+
+    def tearDown(self):
+        if hasattr(app._thread_local, "conn") and app._thread_local.conn is not None:
+            app._thread_local.conn.close()
+            app._thread_local.conn = None
+        self.tmpdir.cleanup()
+
+    def test_redact_secrets_strips_telegram_token_url(self):
+        msg = "HTTPSConnectionPool: Max retries exceeded with url: /bot555123:HW_SECRET_TOKEN/sendMessage"
+        scrubbed = app.redact_secrets(msg)
+        self.assertNotIn("555123:HW_SECRET_TOKEN", scrubbed)
+        self.assertIn("/bot<REDACTED>/sendMessage", scrubbed)
+
+    def test_escape_html_attr_preserves_query_entities_and_quotes(self):
+        raw_url = 'https://example.com/fab?a=1&region=tw&section=hbm&copy=1&q="cowos"'
+        escaped = app.escape_html_attr(raw_url)
+        self.assertIn("&amp;region=tw", escaped)
+        self.assertIn("&amp;section=hbm", escaped)
+        self.assertIn("&amp;copy=1", escaped)
+        self.assertIn("&quot;cowos&quot;", escaped)
+        self.assertNotIn("®", escaped)
+        self.assertNotIn("§", escaped)
+        self.assertNotIn("©", escaped)
+
+    def test_clean_text_strips_html_without_eating_math(self):
+        raw = "<div>CoWoS pitch < 10um &amp; thermal > 2000 W/m*K</div>"
+        self.assertEqual(app.clean_text(raw), "CoWoS pitch < 10um & thermal > 2000 W/m*K")
+
+    def test_llm_outage_preserves_queue_and_reloads_from_sqlite(self):
+        items = [
+            {
+                "title": f"HBM4 Milestone {i}",
+                "url": f"https://example.com/hw-{i}",
+                "source": "Test",
+                "source_type": "rss",
+                "raw_summary": "Detailed 2048-bit interface bandwidth specs " * 10,
+                "_enqueued_at": app.utc_now().isoformat(),
+            }
+            for i in range(4)
+        ]
+        app.CANDIDATE_QUEUE.extend(items)
+        app.db_enqueue_pending(items)
+
+        with patch.object(app, "classify_batch", return_value=None), patch.object(
+            app, "send_telegram", return_value=True
+        ) as mock_tg:
+            app.drain_queue()
+
+        self.assertEqual(len(app.CANDIDATE_QUEUE), 4)
+        self.assertTrue(all(it.get("_retry_count", 0) == 0 for it in app.CANDIDATE_QUEUE))
+        mock_tg.assert_called_once()
+
+        app.CANDIDATE_QUEUE.clear()
+        app.SEEN_URLS_CACHE.clear()
+        app.SEEN_FINGERPRINTS_CACHE.clear()
+        self.assertEqual(app.load_pending_queue(), 4)
+
+    def test_alert_overflow_stays_pending_and_digest_isolates_poison_item(self):
+        orig_max = app.MAX_ALERTS_PER_FLUSH
+        app.MAX_ALERTS_PER_FLUSH = 2
+        try:
+            for idx in range(3):
+                app.insert_item(
+                    {
+                        "title": f"Alert Signal {idx}",
+                        "url": f"https://example.com/a-{idx}",
+                        "source": "Test",
+                        "source_type": "rss",
+                        "category": "Packaging",
+                        "hardware_domain": "packaging",
+                        "bottleneck_addressed": "interconnect",
+                        "specific_tech": "CoWoS-L",
+                        "relevance_score": 9.0,
+                        "why_it_matters": "Detail",
+                        "ai_revolution_thesis": "Thesis",
+                        "telegram_summary": "Summary",
+                        "raw_summary": "Raw",
+                        "raw_llm_json": "{}",
+                    }
+                )
+            with patch.object(app, "send_telegram", return_value=(True, False)):
+                self.assertEqual(app.flush_pending_alerts(), 2)
+                self.assertEqual(app.send_digest(), 0)
+                self.assertEqual(app.flush_pending_alerts(), 1)
+        finally:
+            app.MAX_ALERTS_PER_FLUSH = orig_max
+
+    def test_arxiv_max_results_capped_at_2000_and_throttled(self):
+        captured_urls = []
+
+        def fake_arxiv_atom(url, **kwargs):
+            captured_urls.append(url)
+            return []
+
+        orig_per_cat = app.ARXIV_RESULTS_PER_CATEGORY
+        app.ARXIV_RESULTS_PER_CATEGORY = 20
+        try:
+            with patch.object(app, "_fetch_arxiv_atom", side_effect=fake_arxiv_atom):
+                app.fetch_arxiv()
+                app.fetch_arxiv()
+        finally:
+            app.ARXIV_RESULTS_PER_CATEGORY = orig_per_cat
+
+        self.assertEqual(len(captured_urls), 1)
+        max_res = int(parse_qs(urlsplit(captured_urls[0]).query)["max_results"][0])
+        self.assertLessEqual(max_res, 2000)
+
+    def test_score_bounds_and_snippet_binary_guard(self):
+        self.assertEqual(app.parse_valid_score(7.5), 7.5)
+        self.assertIsNone(app.parse_valid_score(85))
+        self.assertIsNone(app.parse_valid_score(-0.5))
+
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.headers = {"Content-Type": "application/pdf", "Content-Length": "314572800"}
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        session = MagicMock()
+        session.get.return_value = resp
+
+        self.assertEqual(app.fetch_webpage_summary_snippet(session, "https://example.com/big.pdf"), "")
+        resp.iter_content.assert_not_called()
+
+    def test_fingerprint_ttl_and_stub_upgrade(self):
+        stub = {
+            "title": "Weekly Semiconductor Supply Roundup",
+            "url": "https://example.com/semi-1",
+            "source": "HN",
+            "source_type": "community",
+            "raw_summary": "Newest Hacker News story. Points: 1. Comments: 0. Text: ",
+        }
+        app.mark_url_processed(stub, "rejected_stub")
+        fp = app.item_fingerprint(stub)
+        rich = dict(stub, raw_summary="Detailed TSMC N2 backside power delivery yield measurements " * 5)
+        self.assertFalse(app.processed_url_exists(rich["url"], item=rich))
+        self.assertFalse(app.processed_fingerprint_exists(fp, item=rich))
+
+        old_ts = (app.utc_now() - dt.timedelta(days=app.FINGERPRINT_TTL_DAYS + 2)).isoformat()
+        conn = app.connect_db()
+        conn.execute(
+            "UPDATE processed_fingerprints SET status = 'rejected', last_seen_at = ? WHERE content_fingerprint = ?",
+            (old_ts, fp),
+        )
+        conn.commit()
+        self.assertFalse(app.processed_fingerprint_exists(fp, item=stub))
+
+
+if __name__ == "__main__":
+    unittest.main()
