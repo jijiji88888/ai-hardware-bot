@@ -190,6 +190,38 @@ class TestHardwareBotResilience(unittest.TestCase):
         finally:
             app.MAX_ALERTS_PER_FLUSH = orig_max
 
+    def test_account_errors_leave_alerts_and_digest_pending(self):
+        for n, score in enumerate((9.0, 7.2)):
+            app.insert_item({"title": f"Story {n}", "url": f"https://example.com/t-{n}", "relevance_score": score})
+        answers = ((401, "Unauthorized"), (403, "Forbidden: bot was kicked"), (400, "Bad Request: chat not found"))
+        for code, text in answers:
+            with self.subTest(text), patch.multiple(
+                app, TELEGRAM_BOT_TOKEN="1:test", TELEGRAM_CHAT_ID="1"
+            ), patch.object(app.time, "sleep"), patch.object(
+                app.requests, "post", return_value=MagicMock(status_code=code, text=text)
+            ) as post:
+                app.flush_pending_alerts()
+                app.send_digest()
+                self.assertTrue(post.called)
+                rows = app.connect_db().execute("SELECT sent_alert, digest_sent FROM items").fetchall()
+                self.assertEqual([tuple(row) for row in rows], [(0, 0), (0, 0)])
+
+    def test_refused_alert_is_skipped_only_if_telegram_takes_others(self):
+        def send(message, **kwargs):
+            return (False, True) if "Refused" in message else (True, False)
+
+        def status(title):
+            return app.connect_db().execute("SELECT sent_alert FROM items WHERE title = ?", (title,)).fetchone()[0]
+
+        alert = {"relevance_score": 9.0}
+        app.insert_item({**alert, "title": "Refused", "url": "https://example.com/refused"})
+        with patch.object(app, "send_telegram", side_effect=send):
+            app.flush_pending_alerts()
+            self.assertEqual(status("Refused"), 0)
+            app.insert_item({**alert, "title": "Accepted", "url": "https://example.com/accepted"})
+            app.flush_pending_alerts()
+        self.assertEqual((status("Refused"), status("Accepted")), (-1, 1))
+
     def test_arxiv_max_results_capped_at_2000_and_throttled(self):
         captured_urls = []
 

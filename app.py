@@ -1074,15 +1074,16 @@ def send_telegram(message, return_status=False):
                         f"{redact_secrets(plain_resp.text[:300])}"
                     )
                     success = False
-                    if 400 <= plain_resp.status_code < 500 and plain_resp.status_code != 429:
+                    # "chat not found", "not enough rights ..." or "PEER_ID_INVALID" are not the message's fault
+                    chat_problem = any(word in plain_resp.text.lower() for word in ("chat", "rights", "peer"))
+                    if plain_resp.status_code == 400 and not chat_problem:
                         permanent_error = True
             else:
+                # 401, 403 or 404: wrong token, or the bot was removed from the chat. Not the message's fault.
                 log.warning(
                     f"Telegram sending issue: {response.status_code} {redact_secrets(response.text[:500])}"
                 )
                 success = False
-                if 400 <= response.status_code < 500 and response.status_code != 429:
-                    permanent_error = True
         except Exception as exc:
             log.warning(f"Telegram sending exception: {redact_secrets(repr(exc))}")
             success = False
@@ -1226,6 +1227,9 @@ def send_immediate_alerts(alert_items, return_failed=False):
 
     if sent_urls:
         log.info(f"Sent {len(sent_urls)} immediate alert item(s).")
+    elif permanently_failed_urls:
+        log.warning("Telegram took none of the alerts, so the chat is the problem. They stay pending.")
+        permanently_failed_urls = []
     return (sent_urls, permanently_failed_urls) if return_failed else sent_urls
 
 
@@ -1323,6 +1327,7 @@ def send_digest():
     batches = _pack_html_batches(header, rows, include_score=True)
 
     sent_ids = []
+    refused_ids = []
     for batch_rows, message in batches:
         ok, perm_err = send_telegram(message, return_status=True)
         if ok:
@@ -1346,9 +1351,8 @@ def send_digest():
                     conn.commit()
                     sent_ids.append(single["id"])
                 elif s_perm:
-                    log.error(f"Telegram permanently rejected digest item id={single['id']}; marking skipped.")
-                    cur.execute("UPDATE items SET digest_sent = -1 WHERE id = ?", (single["id"],))
-                    conn.commit()
+                    log.error(f"Telegram permanently rejected digest item id={single['id']}.")
+                    refused_ids.append(single["id"])
                 else:
                     transient_hit = True
                     break
@@ -1357,9 +1361,8 @@ def send_digest():
             continue
 
         if perm_err and len(batch_rows) == 1:
-            log.error(f"Telegram permanently rejected digest item id={batch_rows[0]['id']}; marking skipped.")
-            cur.execute("UPDATE items SET digest_sent = -1 WHERE id = ?", (batch_rows[0]["id"],))
-            conn.commit()
+            log.error(f"Telegram permanently rejected digest item id={batch_rows[0]['id']}.")
+            refused_ids.append(batch_rows[0]["id"])
             continue
 
         log.warning("Digest send failed; remaining unsent items stay pending.")
@@ -1367,6 +1370,9 @@ def send_digest():
 
     if sent_ids:
         log.info(f"Sent {len(sent_ids)} digest items.")
+        # Skip a refused story only if others got through. Otherwise the chat is the problem.
+        cur.executemany("UPDATE items SET digest_sent = -1 WHERE id = ?", [(item_id,) for item_id in refused_ids])
+        conn.commit()
     return len(sent_ids)
 
 
