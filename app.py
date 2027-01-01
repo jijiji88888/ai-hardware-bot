@@ -332,6 +332,7 @@ NO_HOMEPAGE_FALLBACK_HOSTS = {
 # ==========================================
 
 CANDIDATE_QUEUE: list = []
+QUEUE_OVERFLOW = threading.Event()  # set while pending_queue holds stories that did not fit into CANDIDATE_QUEUE
 SEEN_URLS_CACHE: dict = {}
 SEEN_FINGERPRINTS_CACHE: dict = {}
 _queue_lock = Lock()
@@ -722,7 +723,7 @@ def db_enqueue_pending(items):
                 (
                     url,
                     item_fingerprint(item),
-                    json.dumps(item, ensure_ascii=False),
+                    storable_text(json.dumps(item, ensure_ascii=False)),
                     item["_enqueued_at"],
                     int(item.get("_retry_count", 0)),
                 )
@@ -757,33 +758,49 @@ def db_remove_pending(urls):
 
 
 def load_pending_queue():
-    """Reload unexpired queued items from SQLite on startup and prune expired rows."""
+    """Fill the free places of CANDIDATE_QUEUE from SQLite, oldest first, and prune expired rows.
+
+    Runs on startup, and after a flush as long as QUEUE_OVERFLOW is set.
+    """
     cutoff = (utc_now() - dt.timedelta(hours=QUEUE_ITEM_TTL_HOURS)).isoformat()
     loaded = 0
     expired_count = 0
+    QUEUE_OVERFLOW.clear()
     try:
         conn = connect_db()
         cur = conn.cursor()
         cur.execute("DELETE FROM pending_queue WHERE enqueued_at < ?", (cutoff,))
         expired_count = cur.rowcount or 0
-        cur.execute("SELECT payload_json, enqueued_at, retry_count FROM pending_queue ORDER BY enqueued_at ASC")
+        # judged, but the bot stopped before it could remove the row
+        cur.execute(
+            """
+            DELETE FROM pending_queue WHERE EXISTS (
+                SELECT 1 FROM processed_urls
+                WHERE processed_urls.url = pending_queue.url AND last_seen_at >= enqueued_at
+            )
+            """
+        )
+        cur.execute("SELECT url, payload_json, enqueued_at, retry_count FROM pending_queue ORDER BY enqueued_at ASC")
         rows = cur.fetchall()
         conn.commit()
     except Exception as exc:
+        QUEUE_OVERFLOW.set()
         log.warning(f"Could not load pending_queue from SQLite: {redact_secrets(repr(exc))}")
         return 0
 
     now = utc_now()
     with _queue_lock:
+        waiting = {item.get("url") for item in CANDIDATE_QUEUE}
         for row in rows:
+            url = row["url"]
+            if url in waiting:
+                continue
             if len(CANDIDATE_QUEUE) >= CANDIDATE_QUEUE_MAX:
+                QUEUE_OVERFLOW.set()
                 break
             try:
                 item = json.loads(row["payload_json"])
             except Exception:
-                continue
-            url = normalize_url(item.get("url", ""))
-            if not url or cache_entry_blocks(SEEN_URLS_CACHE.get(url), item=item):
                 continue
             item["url"] = url
             fp = item_fingerprint(item)
@@ -933,8 +950,16 @@ def mark_url_processed(item, status):
 
 
 def insert_item(item, sent_alert=0, digest_sent=0):
+    """Store an accepted story. Returns False if its address or its title is already there: the headline-only
+    and the full version of a story can both have been waiting for the LLM."""
     conn = connect_db()
     cur = conn.cursor()
+    fp = item_fingerprint(item)
+    if fp:
+        cutoff = (utc_now() - dt.timedelta(days=FINGERPRINT_TTL_DAYS)).isoformat()
+        cur.execute("SELECT 1 FROM items WHERE content_fingerprint = ? AND created_at >= ? LIMIT 1", (fp, cutoff))
+        if cur.fetchone():
+            return False
     try:
         cur.execute(
             """
@@ -949,7 +974,7 @@ def insert_item(item, sent_alert=0, digest_sent=0):
             """,
             (
                 normalize_url(item.get("url", "")),
-                item_fingerprint(item),
+                fp,
                 item.get("title", ""),
                 item.get("source", ""),
                 item.get("source_type", ""),
@@ -2706,7 +2731,7 @@ def classify_and_insert(candidates):
                 "why_it_matters": clean_text(result.get("why_it_matters", ""))[:cap],
                 "ai_revolution_thesis": clean_text(result.get("ai_revolution_thesis", ""))[:cap],
                 "telegram_summary": clean_text(result.get("telegram_summary", ""))[:cap],
-                "raw_llm_json": json.dumps(result, ensure_ascii=False),
+                "raw_llm_json": storable_text(json.dumps(result, ensure_ascii=False)),
             }
 
             if insert_item(item, sent_alert=0, digest_sent=0):
@@ -2834,7 +2859,11 @@ def fetch_and_enqueue():
         send_telegram_document(filename, report_content)
 
     new_items = []
+    known_items = []
     for item in raw_items:
+        for key, value in item.items():
+            if isinstance(value, str):
+                item[key] = storable_text(value)
         url = normalize_url(item.get("url", ""))
         if not url:
             continue
@@ -2842,27 +2871,29 @@ def fetch_and_enqueue():
         fp = item_fingerprint(item)
         item["content_fingerprint"] = fp
 
-        if cache_entry_blocks(SEEN_URLS_CACHE.get(url), item=item) or cache_entry_blocks(
-            SEEN_FINGERPRINTS_CACHE.get(fp), item=item, ttl_days=FINGERPRINT_TTL_DAYS
+        if (
+            cache_entry_blocks(SEEN_URLS_CACHE.get(url), item=item)
+            or cache_entry_blocks(SEEN_FINGERPRINTS_CACHE.get(fp), item=item, ttl_days=FINGERPRINT_TTL_DAYS)
+            or processed_url_exists(url, item=item)
+            or processed_fingerprint_exists(fp, item=item)
         ):
-            continue
-        if processed_url_exists(url, item=item) or processed_fingerprint_exists(fp, item=item):
+            known_items.append(item)
             continue
         new_items.append((url, fp, item))
+    # Stories with text first: then a headline-only copy of the same story counts as known.
+    new_items.sort(key=lambda entry: substantive_summary_len(entry[2]) < 80)
 
-    added = 0
-    dropped = 0
     enqueued_now = []
     now = utc_now()
     now_iso = now.isoformat()
     with _queue_lock:
+        # Also a known title at a new address. Otherwise its feed would offer it again in every round.
+        for item in known_items:
+            SEEN_URLS_CACHE.setdefault(item["url"], {"ts": now, "summary_len": substantive_summary_len(item)})
         for url, fp, item in new_items:
             if cache_entry_blocks(SEEN_URLS_CACHE.get(url), item=item) or cache_entry_blocks(
                 SEEN_FINGERPRINTS_CACHE.get(fp), item=item, ttl_days=FINGERPRINT_TTL_DAYS
             ):
-                continue
-            if len(CANDIDATE_QUEUE) >= CANDIDATE_QUEUE_MAX:
-                dropped += 1
                 continue
 
             slen = substantive_summary_len(item)
@@ -2870,9 +2901,7 @@ def fetch_and_enqueue():
             if fp:
                 SEEN_FINGERPRINTS_CACHE[fp] = {"ts": now, "summary_len": slen}
             item["_enqueued_at"] = now_iso
-            CANDIDATE_QUEUE.append(item)
             enqueued_now.append(item)
-            added += 1
 
         if len(SEEN_URLS_CACHE) > 20_000:
             oldest_urls = list(SEEN_URLS_CACHE.keys())[:10000]
@@ -2892,14 +2921,17 @@ def fetch_and_enqueue():
                 if q_fp:
                     SEEN_FINGERPRINTS_CACHE[q_fp] = {"ts": now, "summary_len": q_len}
 
+        # SQLite first: a flush must not finish a story before its row exists.
+        db_enqueue_pending(enqueued_now)
+        free = max(0, CANDIDATE_QUEUE_MAX - len(CANDIDATE_QUEUE))
+        CANDIDATE_QUEUE.extend(enqueued_now[:free])
         depth = len(CANDIDATE_QUEUE)
 
-    if enqueued_now:
-        db_enqueue_pending(enqueued_now)
-
-    if dropped:
-        log.warning(f"[{ts}] Queue full. Dropped {dropped} overflow item(s). Increase CANDIDATE_QUEUE_MAX if needed.")
-    log.info(f"[{ts}] +{added} new items queued. Depth: {depth}")
+    overflow = len(enqueued_now[free:])
+    if overflow:
+        QUEUE_OVERFLOW.set()
+        log.warning(f"[{ts}] Queue full. {overflow} item(s) wait in SQLite until there is room.")
+    log.info(f"[{ts}] +{len(enqueued_now)} new items queued. Depth: {depth}")
     touch_healthcheck()
 
 
@@ -2924,9 +2956,10 @@ def requeue_failed_items(items, max_retries=None, is_outage=False):
                 if item["_retry_count"] > max_retries:
                     permanently_dropped.append(item)
                     continue
-            if len(CANDIDATE_QUEUE) >= CANDIDATE_QUEUE_MAX:
-                break
-            CANDIDATE_QUEUE.append(item)
+            if len(CANDIDATE_QUEUE) < CANDIDATE_QUEUE_MAX:
+                CANDIDATE_QUEUE.append(item)
+            else:
+                QUEUE_OVERFLOW.set()
             requeued_items.append(item)
             added += 1
 
@@ -3014,6 +3047,9 @@ def flush_queue():
         _llm_consecutive_outages = 0
         _llm_backoff_until = None
         _notify_llm_recovery_if_needed()
+
+    if QUEUE_OVERFLOW.is_set():
+        load_pending_queue()
 
     log.info(f"LLM ({llm_label}) processed {processed} item(s); inserted {inserted} relevant item(s).")
 

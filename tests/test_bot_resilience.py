@@ -291,6 +291,45 @@ class TestHardwareBotResilience(unittest.TestCase):
         conn.commit()
         self.assertFalse(app.processed_fingerprint_exists(fp, item=stub))
 
+    @staticmethod
+    def _found(n, **changes):
+        return {
+            "title": f"Interconnect result number {n}",
+            "url": f"https://example.com/story-{n}",
+            "source": "Test",
+            "source_type": "rss",
+            "raw_summary": f"Measured bandwidth and power of design {n}. " * 5,
+            **changes,
+        }
+
+    def _accepted_titles(self, found):
+        """One fetch and the flushes after it, with an LLM that accepts everything."""
+
+        def accept(batch):
+            return [{"index": n, "relevant": True, "score": 7.2} for n in range(len(batch))]
+
+        with patch.object(app, "fetch_all_sources", return_value=found), patch.object(
+            app, "classify_batch", side_effect=accept
+        ), patch.object(app.time, "sleep"), patch.object(app, "send_telegram", return_value=True):
+            app.run_pipeline()
+        return [row["title"] for row in app.connect_db().execute("SELECT title FROM items ORDER BY id")]
+
+    def test_stories_beyond_the_queue_limit_wait_in_sqlite(self):
+        with patch.object(app, "CANDIDATE_QUEUE_MAX", 3):
+            self.assertEqual(len(self._accepted_titles([self._found(n) for n in range(5)])), 5)
+        waiting = app.connect_db().execute("SELECT count(*) FROM pending_queue").fetchone()[0]
+        self.assertEqual(waiting, 0)
+
+    def test_one_broken_character_costs_no_story(self):
+        found = [self._found(0), self._found(1, title="Half an emoji \ud83d in the title"), self._found(2)]
+        self.assertEqual(len(self._accepted_titles(found)), 3)
+
+    def test_headline_only_copy_is_not_reported_twice(self):
+        full = self._found(1)
+        headline = self._found(1, url="https://example.com/forum-1", raw_summary="")
+        self.assertEqual(self._accepted_titles([headline, full]), [full["title"]])
+        self.assertFalse(app.insert_item({**headline, "relevance_score": 9.0}), "the same title is stored already")
+
 
 if __name__ == "__main__":
     unittest.main()
