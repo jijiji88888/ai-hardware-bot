@@ -185,6 +185,28 @@ class TestHardwareBotResilience(unittest.TestCase):
         self.assertFalse(app._is_refusal(400, "API key not valid"))
         self.assertFalse(app._is_refusal(503, "The model is overloaded"))
 
+    def test_rate_limit_does_not_split_the_batches(self):
+        for status, embedded in ((429, False), (503, False), (200, True)):
+            sizes, busy = [], iter([False, True, True, False, True, False])
+
+            def post(url, json=None, **_):
+                sizes.append(len(app.json.loads(json["messages"][1]["content"])["items"]))
+                answer = {"results": [{"index": n, "relevant": False, "score": 2} for n in range(sizes[-1])]}
+                body = {"choices": [{"message": {"content": app.json.dumps(answer)}}]}
+                if next(busy):
+                    body = {"error": {"code": 429, "message": "rate limit"}}
+                    return MagicMock(status_code=status, text="rate limit", json=lambda: body)
+                return MagicMock(status_code=200, text="ok", json=lambda: body)
+
+            size = app.LLM_BATCH_SIZE
+            items = [{"title": f"Story {status} {embedded} {n}", "url": f"https://example.com/{status}{embedded}{n}"} for n in range(3 * size)]
+            with patch.object(app.requests, "post", side_effect=post), patch.object(app.time, "sleep"), patch.object(
+                app, "_get_llm_execution_plan", return_value=[("openrouter", "a-model")]
+            ), patch.object(app, "LLM_MODEL_MAX_RETRIES", 1):
+                result = app.classify_and_insert(items)
+            self.assertEqual(sizes, [size] * 6)
+            self.assertEqual((result["processed"], result["failed_items"], result["suspect_items"]), (3 * size, [], []))
+
     def test_alert_overflow_stays_pending_and_digest_isolates_poison_item(self):
         orig_max = app.MAX_ALERTS_PER_FLUSH
         app.MAX_ALERTS_PER_FLUSH = 2

@@ -2150,6 +2150,7 @@ DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4-flash"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 _AUTH_ERROR = object()
 _REFUSED = object()  # a model answered, but declines this content
+_UNAVAILABLE = object()  # no model took the request (rate limit, overload, refused key); the content plays no part
 
 _GEMINI_REFUSALS = {"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "LANGUAGE"}
 _REFUSAL_HINTS = ("flagged", "moderation", "content_filter", "content exists risk", "content policy")
@@ -2462,6 +2463,7 @@ def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False
     )
 
     for attempt in range(LLM_MODEL_MAX_RETRIES):
+        failure = None
         try:
             response = requests.post(
                 url,
@@ -2498,11 +2500,13 @@ def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False
                             f"{label} auth error ({err_code}); skipping remaining {spec['label']} models. {err_msg}"
                         )
                         return _AUTH_ERROR
-                    if fast_fail and str(err_code) in {"429", "503"}:
+                    if str(err_code) in {"429", "503"}:
+                        failure = _UNAVAILABLE
+                    if fast_fail and failure is _UNAVAILABLE:
                         log.warning(
                             f"{label} rate-limited/overloaded ({err_code}); switching to next model immediately. {err_msg}"
                         )
-                        return None
+                        return failure
                     raise ValueError(f"Embedded API error ({err_code}): {err_msg}")
 
                 if DEBUG_LLM:
@@ -2522,12 +2526,14 @@ def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False
                 )
                 return _AUTH_ERROR
 
-            if fast_fail and response.status_code in {429, 503}:
+            if response.status_code in {429, 503}:
+                failure = _UNAVAILABLE
+            if fast_fail and failure is _UNAVAILABLE:
                 log.warning(
                     f"{label} HTTP {response.status_code}; switching to next model immediately. "
                     f"{response.text[:300]}"
                 )
-                return None
+                return failure
 
             if response.status_code in {429, 500, 502, 503, 504}:
                 if attempt + 1 < LLM_MODEL_MAX_RETRIES:
@@ -2542,7 +2548,7 @@ def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False
                     f"{label} failed after {LLM_MODEL_MAX_RETRIES} attempt(s) "
                     f"with status {response.status_code}."
                 )
-                return None
+                return failure
 
             log.error(f"{label} error: {response.status_code} {response.text[:1000]}")
             return None
@@ -2557,17 +2563,19 @@ def _call_llm_model(provider, model, system_prompt, user_prompt, fast_fail=False
                     f"{label} failed after {LLM_MODEL_MAX_RETRIES} attempt(s): {redact_secrets(repr(exc))}"
                 )
 
-    return None
+    return failure
 
 
 def _run_llm_chain(system_prompt, user_prompt, plan=None):
     """Execute the flattened (provider, model) chain sequentially until one succeeds.
 
-    Returns its results, _REFUSED if a model answered but declined the content, or None if none could be used.
+    Returns its results, _REFUSED if a model answered but declined the content, _UNAVAILABLE if no model took the
+    request, or None if the answers could not be used.
     """
     plan = _get_llm_execution_plan() if plan is None else plan
     dead_providers = set()
     refused = False
+    failed = False
     prev_provider = None
 
     for idx, (provider, model) in enumerate(plan):
@@ -2599,8 +2607,9 @@ def _run_llm_chain(system_prompt, user_prompt, plan=None):
             continue
         if results is _REFUSED:
             refused = True
-            continue
-        if results is not None:
+        elif results is None:
+            failed = True
+        elif results is not _UNAVAILABLE:
             return results
 
     if refused:
@@ -2609,7 +2618,7 @@ def _run_llm_chain(system_prompt, user_prompt, plan=None):
         "All configured LLM models failed (%s). Batch will be preserved in queue for backoff retry."
         % (_active_llm_label(),)
     )
-    return None
+    return None if failed else _UNAVAILABLE
 
 
 def classify_batch(candidates):
@@ -2737,9 +2746,9 @@ def classify_and_insert(candidates):
     """Classify the stories in batches and store the verdicts.
 
     A batch that fails is halved and tried again after the others, until the one story that the LLM declines or
-    can't handle stands alone. That story lands in suspect_items and uses up a retry. Three failures in a row (eight
-    if it already judged something in this flush) mean that the LLM itself is down: everything left lands in
-    failed_items and keeps its retries.
+    can't handle stands alone. That story lands in suspect_items and uses up a retry. If the LLM is only busy, the
+    batch stays whole, because every call counts then. Three failures in a row (eight if it already judged something
+    in this flush) mean that the LLM itself is down: everything left lands in failed_items and keeps its retries.
     """
     global _last_verdict_at
     inserted_count = 0
@@ -2759,7 +2768,7 @@ def classify_and_insert(candidates):
         log.info(f"Processing batch of {len(batch)} item(s) with {llm_label}; {len(batches)} more to go...")
 
         results = classify_batch(batch)
-        if results is None or results is _REFUSED:
+        if results is None or results is _REFUSED or results is _UNAVAILABLE:
             # Declined content is the story's own fault only while the LLM takes other stories.
             declined = results is _REFUSED and (
                 processed_count > 0
@@ -2771,7 +2780,9 @@ def classify_and_insert(candidates):
                     for left_over in (batch, *batches):
                         failed_items.extend(left_over)
                     break
-            if len(batch) > 1:
+            if results is _UNAVAILABLE:
+                batches.append(batch)
+            elif len(batch) > 1:
                 half = len(batch) // 2
                 batches.extend([batch[:half], batch[half:]])
             elif declined or processed_count > 0:
