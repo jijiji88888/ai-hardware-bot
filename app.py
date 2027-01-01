@@ -29,6 +29,7 @@ from scrapers import (
     browser_get,
     fetch_rss_with_tls_fallback,
     is_block_page,
+    read_capped,
     safe_http_get,
     scrape_single_html_target as _scrape_single_html_target_impl,
 )
@@ -1389,7 +1390,9 @@ def _fetch_arxiv_atom(url, max_retries=3, timeout=45):
     last_exc = None
     for attempt in range(max_retries):
         try:
-            resp = safe_http_get(url, headers=ARXIV_HEADERS, timeout=(10, timeout), max_bytes=10 * 1024 * 1024)
+            resp = safe_http_get(
+                url, headers=ARXIV_HEADERS, timeout=(10, timeout), max_bytes=10 * 1024 * 1024, max_seconds=120
+            )
             resp.raise_for_status()
             parsed = feedparser.parse(resp.content)
             if parsed.bozo and not parsed.entries:
@@ -1890,16 +1893,8 @@ def fetch_webpage_summary_snippet(session, url, timeout=6, max_bytes=262144):
                 except ValueError:
                     pass
 
-            chunks = []
-            total_read = 0
-            for chunk in resp.iter_content(chunk_size=16384):
-                if not chunk:
-                    continue
-                chunks.append(chunk)
-                total_read += len(chunk)
-                if b"</head>" in chunk.lower() or total_read >= max_bytes:
-                    break
-            html_text = b"".join(chunks).decode("utf-8", errors="replace")
+            head = read_capped(resp, max_bytes, time.monotonic() + 2 * timeout, stop_at=b"</head>")
+            html_text = head.decode("utf-8", errors="replace")
 
         og_match = re.search(
             r'<meta\s+[^>]*property=[\'"]og:description[\'"][^>]*content=[\'"]([^\'"]+)[\'"]',

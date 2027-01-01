@@ -150,6 +150,7 @@ class TestHardwareBotResilience(unittest.TestCase):
 
         self.assertEqual(app.fetch_webpage_summary_snippet(session, "https://example.com/big.pdf"), "")
         resp.iter_content.assert_not_called()
+        self.assertEqual(resp.raw.mock_calls, [], "the body must stay unread")
 
     def test_fingerprint_ttl_and_stub_upgrade(self):
         stub = {

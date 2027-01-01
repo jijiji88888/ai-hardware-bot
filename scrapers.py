@@ -35,6 +35,7 @@ HTML_BROWSER_HEADERS = {
 SCRAPER_PROXY_URL = os.getenv("SCRAPER_PROXY_URL", "").strip()
 JINA_API_KEY = os.getenv("JINA_API_KEY", "").strip()
 MAX_HTTP_RESPONSE_BYTES = 5 * 1024 * 1024
+MAX_HTTP_SECONDS = 60
 
 _TLS_IMPERSONATE_DOMAINS = {
     "datacenterdynamics.com",
@@ -58,12 +59,17 @@ _BLOCK_PAGE_PATTERNS = (
 class _BoundedResponse:
     """Lightweight response wrapper carrying strictly size-capped bytes."""
 
-    def __init__(self, status_code, headers, content, encoding=None, apparent_encoding=None):
+    def __init__(self, status_code, headers, content, encoding=None):
         self.status_code = status_code
         self.headers = headers or {}
         self.content = content
         self.encoding = encoding
-        self.apparent_encoding = apparent_encoding
+
+    @property
+    def apparent_encoding(self):
+        """Guess the charset from the kept bytes. The property of the same name in requests would read
+        the consumed stream again and raise."""
+        return requests.compat.chardet.detect(self.content)["encoding"]
 
     @property
     def text(self):
@@ -77,8 +83,37 @@ class _BoundedResponse:
             raise requests.HTTPError(f"HTTP {self.status_code}")
 
 
-def safe_http_get(url, headers=None, timeout=(10, 20), proxies=None, max_bytes=MAX_HTTP_RESPONSE_BYTES, allow_redirects=True):
-    """Stream an HTTP GET response and cap bytes read to prevent OOM on oversized files."""
+def read_capped(resp, max_bytes, deadline, stop_at=None):
+    """Read at most max_bytes of a streamed response and give up at the deadline.
+
+    requests applies its timeout to every single read. A server that sends a few bytes at a time never
+    runs into it and could hold up its group of sources for hours.
+    """
+    read_some = getattr(resp.raw, "read1", resp.raw.read)
+    body = bytearray()
+    while len(body) < max_bytes:
+        if time.monotonic() > deadline:
+            raise requests.exceptions.ReadTimeout("download hit its overall time limit")
+        chunk = read_some(65536, decode_content=True)
+        if not chunk:
+            break
+        body += chunk
+        if stop_at and stop_at in body.lower():
+            break
+    return bytes(body[:max_bytes])
+
+
+def safe_http_get(
+    url,
+    headers=None,
+    timeout=(10, 20),
+    proxies=None,
+    max_bytes=MAX_HTTP_RESPONSE_BYTES,
+    allow_redirects=True,
+    max_seconds=MAX_HTTP_SECONDS,
+):
+    """Stream an HTTP GET response and keep at most max_bytes of it to prevent OOM on oversized files."""
+    deadline = time.monotonic() + max_seconds
     with requests.get(
         url,
         headers=headers,
@@ -87,31 +122,27 @@ def safe_http_get(url, headers=None, timeout=(10, 20), proxies=None, max_bytes=M
         allow_redirects=allow_redirects,
         stream=True,
     ) as resp:
-        content_len = resp.headers.get("Content-Length")
-        if content_len:
-            try:
-                if int(content_len) > max_bytes:
-                    raise ValueError(f"Response Content-Length {content_len} exceeds limit {max_bytes}")
-            except ValueError as exc:
-                if "exceeds limit" in str(exc):
-                    raise
-        chunks = []
-        total = 0
-        for chunk in resp.iter_content(chunk_size=32768):
-            if not chunk:
-                continue
-            if total + len(chunk) > max_bytes:
-                chunks.append(chunk[: max(0, max_bytes - total)])
-                break
-            chunks.append(chunk)
-            total += len(chunk)
+        content = read_capped(resp, max_bytes, deadline)
+        if len(content) == max_bytes:
+            log.warning(f"Response from {urlsplit(url).netloc} cut off at {max_bytes} bytes.")
         return _BoundedResponse(
             status_code=resp.status_code,
-            headers=dict(resp.headers),
-            content=b"".join(chunks),
+            headers=resp.headers,
+            content=content,
             encoding=resp.encoding,
-            apparent_encoding=getattr(resp, "apparent_encoding", None),
         )
+
+
+def _curl_get_capped(url, max_bytes, **kwargs):
+    """curl_cffi GET that keeps at most max_bytes, like safe_http_get. Its timeout covers the whole download."""
+    body = bytearray()
+
+    def keep(chunk):
+        body.extend(chunk[: max_bytes - len(body)])
+        return len(chunk)
+
+    resp = curl_requests.get(url, content_callback=keep, **kwargs)
+    return _BoundedResponse(resp.status_code, resp.headers, bytes(body), resp.encoding)
 
 
 def is_block_page(text):
@@ -243,7 +274,7 @@ def browser_get(url, headers=None, timeout=20, accept_json=False, max_bytes=MAX_
                     kwargs["headers"] = safe_headers
                 if proxies:
                     kwargs["proxies"] = proxies
-                resp = curl_requests.get(url, **kwargs)
+                resp = _curl_get_capped(url, max_bytes, **kwargs)
                 last_resp = resp
                 if resp.status_code == 200:
                     return resp
