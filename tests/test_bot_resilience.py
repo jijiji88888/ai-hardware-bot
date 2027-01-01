@@ -57,6 +57,13 @@ class TestHardwareBotResilience(unittest.TestCase):
         raw = "<div>CoWoS pitch < 10um &amp; thermal > 2000 W/m*K</div>"
         self.assertEqual(app.clean_text(raw), "CoWoS pitch < 10um & thermal > 2000 W/m*K")
 
+    def test_clean_text_removes_only_real_tags(self):
+        for text in ("for n<N the link runs at >1 TB/s", "std::vector<int> beats List<String>", "a <b and c> d"):
+            self.assertEqual(app.clean_text(text), text)
+        markup = '<p class="lead">A &lt;b&gt;bold&lt;/b&gt; claim<br/> with a <a href="https://example.com/?a=1">link</a></p>'
+        self.assertEqual(app.clean_text(markup), "A bold claim with a link")
+        self.assertEqual(app.clean_text("half an emoji \ud83d here"), "half an emoji here")
+
     def test_llm_outage_preserves_queue_and_reloads_from_sqlite(self):
         items = [
             {

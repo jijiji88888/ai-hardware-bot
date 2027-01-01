@@ -157,13 +157,31 @@ def _utc_now():
     return dt.datetime.now(dt.timezone.utc)
 
 
+_ATTRIBUTE = r"""[\w:@.-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+)"""
+_HTML_TAG_RE = re.compile(
+    r"<!--[^<>]*-->"
+    r"|</[a-z][\w:-]*\s*>"
+    rf"|<[a-z][\w:-]*\s+{_ATTRIBUTE}(?:\s+(?:{_ATTRIBUTE}|[\w:@.-]+))*\s*/?>"
+    r"|<[abipqsu]\s*/?>"
+    r"|<(?:article|aside|blockquote|br|center|cite|code|dd|del|div|dl|dt|em|figcaption|figure|font|footer|h[1-6]|header|hr"
+    r"|iframe|img|ins|li|mark|ol|picture|pre|section|small|span|strike|strong|sub|sup|table|tbody|td|th|thead|time|tr|tt|ul"
+    r"|video|wbr)(?:\s[^<>]*=[^<>]*|\s*/?)>",
+    re.IGNORECASE,
+)
+
+
+def storable_text(text):
+    """Drop broken characters (half an emoji), which neither SQLite nor Telegram accepts."""
+    return text.encode("utf-8", "ignore").decode("utf-8")
+
+
 def _clean_text(text):
+    """Plain text without HTML. Only real tags go: "for n<N the bandwidth is >1 TB/s" and "vector<int>" are text."""
     if not text:
         return ""
-    text = html.unescape(str(text))
-    text = re.sub(r"</?[a-zA-Z][^>]*>", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    text = _HTML_TAG_RE.sub(" ", str(text))
+    text = _HTML_TAG_RE.sub(" ", html.unescape(text))
+    return " ".join(storable_text(text).split())
 
 
 def _normalize_url(url):
@@ -206,7 +224,7 @@ def split_pipe_specs(raw):
         elif ch == "[":
             bracket_depth += 1
             buf.append(ch)
-        elif ch == "]":
+        elif ch == "]" and bracket_depth > 0:
             bracket_depth -= 1
             buf.append(ch)
         elif ch == "|" and paren_depth == 0 and bracket_depth == 0:
